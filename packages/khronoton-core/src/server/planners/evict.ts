@@ -157,6 +157,7 @@ export const evictPlanner: StepPlanner = async (
     config.chainId,
     `(${evct}.URHC_BuildEvictPlans (read-string "fvt-id"))`,
     { "fvt-id": fvtId },
+    ctx.config?.autoGasCeiling,
   );
   if (!result.ok) {
     throw new Error(result.error ?? "evict plan read failed");

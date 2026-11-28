@@ -15,7 +15,9 @@
  * never go through `executeCodexTransaction`'s AUTO-gas-eligible
  * `preflightRead` path) resolve whether the target StoaChain account needs
  * creating before the real `LQD|C_UnwrapStoa` call is built:
- * `DALOS.UR_AccountKadena` resolves the target address, then
+ * `DALOS.UR_AccountStoa` resolves the target address (renamed from
+ * `UR_AccountKadena` in Ouronet's own Kadena->Stoa sweep — see the call
+ * site's own doc for the measured resolution-error this fix closes), then
  * `coin.get-balance` (wrapped in `try false`, bare `coin`, no namespace
  * prefix — `coin` is Kadena's own root/system module, confirmed against
  * OuronetUI's own bare `coin.get-balance`/`coin.TRANSFER` calls, unlike
@@ -72,7 +74,7 @@ interface StoaUnwrapPlannerParams {
  *
  * 1. Parse + validate `patronAccount`/`amount` from `step.planner_params_json`.
  * 2. Derive `executor = k:<the step's own first signer's publicKey>`.
- * 3. Resolve the target StoaChain account via `DALOS.UR_AccountKadena` — a
+ * 3. Resolve the target StoaChain account via `DALOS.UR_AccountStoa` — a
  *    chain-read-sourced value, so it is shape-guarded (unlike `patronAccount`,
  *    which is operator-configured) before it is trusted anywhere downstream.
  * 4. Probe whether the target already exists via `coin.get-balance` wrapped
@@ -138,14 +140,24 @@ export const stoaUnwrapPlanner: StepPlanner = async (
   // never inherit the step's own AUTO-gas config (it would otherwise run the
   // full buy-gas pipeline, enforcing `GAS_PAYER`'s payable-module whitelist
   // on a read that needs no sponsorship at all).
+  //
+  // `UR_AccountStoa`, NOT `UR_AccountKadena` — a real measured bug: the
+  // member was renamed in Ouronet's own Kadena->Stoa sweep (confirmed live:
+  // `UR_AccountStoa` resolves, `UR_AccountKadena` does not — "Module
+  // ouronet-ns.DALOS has no such member: UR_AccountKadena"). OuronetUI
+  // carries a redirect entry for exactly this rename (`staleNames.ts:110`);
+  // this planner never did, so it failed outright on every real call. A
+  // RESOLUTION error, not a Pact-level one — `try` cannot catch it, so this
+  // planner has never worked against a live chain until this fix.
   const resolveResult = await dirtyReadPlan(
     ctx.runtime,
     config.chainId,
-    `(${dalos}.UR_AccountKadena (read-string "patron"))`,
+    `(${dalos}.UR_AccountStoa (read-string "patron"))`,
     { patron: patronAccount },
+    ctx.config?.autoGasCeiling,
   );
   if (!resolveResult.ok) {
-    throw new Error(resolveResult.error ?? "UR_AccountKadena read failed");
+    throw new Error(resolveResult.error ?? "UR_AccountStoa read failed");
   }
 
   const targetData = resolveResult.data;
@@ -155,7 +167,7 @@ export const stoaUnwrapPlanner: StepPlanner = async (
   // either `payload` or a capability line.
   if (typeof targetData !== "string" || !ACCOUNT_SHAPE.test(targetData)) {
     throw new Error(
-      `ouronet.stoa-unwrap: UR_AccountKadena returned a malformed target account: ${JSON.stringify(targetData)}`,
+      `ouronet.stoa-unwrap: UR_AccountStoa returned a malformed target account: ${JSON.stringify(targetData)}`,
     );
   }
   const targetAccount = targetData;
@@ -165,6 +177,7 @@ export const stoaUnwrapPlanner: StepPlanner = async (
     config.chainId,
     '(try false (coin.get-balance (read-string "target")))',
     { target: targetAccount },
+    ctx.config?.autoGasCeiling,
   );
   if (!existenceResult.ok) {
     throw new Error(existenceResult.error ?? "coin.get-balance existence probe failed");

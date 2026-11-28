@@ -4,6 +4,34 @@ All notable changes to `@ancientpantheon/khronoton-core`.
 
 The engine's pre-extraction history lives in the AncientHoldings hub, whose inline scheduler ("Cronoton") this package extracts and generalises.
 
+## 0.27.0 — 2026-11-28
+
+**MINOR — follow-on fix for 0.26.0: `dirtyReadPlan` never set a `gasLimit` at all (silently defaulting to the SDK's own bare 2500, far below what Ouronet's own heavy-read entrypoints need), and `stoa-unwrap.ts` called a renamed, non-existent core member.**
+
+**Bug A — measured on a live dry run immediately after 0.26.0 shipped:** every `ouronet.aqp-unstall`
+step now failed with `"Gas limit \"2500\" exceeded: 40001"`. 0.26.0's new `dirtyReadPlan` helper
+built its transaction via `setMeta({ chainId })` only — `@kadena/client`'s own builder defaults an
+omitted `gasLimit` to 2500, and Pact's LOCAL EXECUTION still enforces whatever limit a command
+declares even though a `dirtyRead` buys no gas. Ouronet's `URH_`/`URHC_`-prefixed entrypoints are
+heavy reads by convention (measured against mainnet: 85,025-266,061 gas for five real vault scans)
+— no fixed default could ever cover them. `stoa-wrap.ts`/`stoa-unwrap.ts` never exposed this by
+luck, not design (their own probes cost ~4 gas). Fixed: `dirtyReadPlan` now resolves its `gasLimit`
+through the SAME `resolveCeiling` helper `simulate`/`fire`/`submit` already use (override → cached
+→ live `getBlockGasLimit()` → `AUTO_GAS_CEILING` fallback) — a dirtyRead buys no gas, so there's no
+cost to sizing it at the full block ceiling. `resolveCeiling` itself is now decoupled from a whole
+`ExecutorCtx` (takes a plain `ceilingOverride: number | undefined`); `dirtyReadPlan` gained an
+optional 5th `ceilingOverride?: number` parameter, threaded through from `ctx.config?.autoGasCeiling`
+at all 5 of its planner call sites. New regression tests prove the resolved `gasLimit` is well
+above 2500, the live-fetch-preferred and explicit-override-wins branches both work.
+
+**Bug B — `stoa-unwrap.ts` called `ouronet-ns.DALOS.UR_AccountKadena`**, renamed to `UR_AccountStoa`
+in Ouronet's own Kadena->Stoa sweep; the old name no longer resolves on the live chain at all (a
+RESOLUTION error, which `try` cannot catch — this planner has never worked against a live chain
+until this rename). Fixed everywhere it appeared.
+
+Reviewed via nectar (single focused correctness pass — a narrow fix building directly on an
+already-fully-reviewed 0.26.0 change): no findings. **1654 specs pass.**
+
 ## 0.26.0 — 2026-11-28
 
 **MINOR — fix the three AQP write planners (`ouronet.aqp-unstall`/`ouronet.aqp-inject`/`ouronet.aqp-evict`) calling core Pact modules directly, which Ouronet's architecture refuses two independent ways; and stop every plan read across all AQP/STOA planners from accidentally consulting the gas station at all.**

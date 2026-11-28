@@ -119,19 +119,31 @@ export function __clearCeilingCacheForTests(): void {
   ceilingCache.clear();
 }
 
-/** Resolves the effective simulate/fire ceiling: an explicit config override
- * wins outright (no network call, no cache lookup); else a cached recent
- * value for this chain when still fresh; else a best-effort live fetch off
- * the ALREADY-CONSTRUCTED client for this fire's own chain, cached for
+/** Resolves the effective simulate/fire ceiling: an explicit override wins
+ * outright (no network call, no cache lookup); else a cached recent value
+ * for this chain when still fresh; else a best-effort live fetch off the
+ * ALREADY-CONSTRUCTED client for this fire's own chain, cached for
  * {@link CEILING_CACHE_TTL_MS}; else the static fallback. Never throws —
  * `getBlockGasLimit` failures are absorbed by the adapter itself (see
  * `blockchain/stoachain.ts`), and an out-of-range value from EITHER source
  * falls back to `AUTO_GAS_CEILING` rather than being trusted verbatim (and
  * is never cached as a sane value in that case — `AUTO_GAS_CEILING` itself
  * IS cached, so a chain whose adapter keeps failing doesn't re-attempt the
- * live fetch on every single call either). */
-export async function resolveCeiling(ctx: ExecutorCtx, client: ChainClient, chainId: string): Promise<number> {
-  if (isSaneCeiling(ctx.config?.autoGasCeiling)) return ctx.config.autoGasCeiling;
+ * live fetch on every single call either).
+ *
+ * Takes the override as a plain `number | undefined`, not a whole
+ * `ExecutorCtx` — {@link dirtyReadPlan} has no `ExecutorCtx` of its own (no
+ * resolver, no step `config`) and needs this SAME resolution (a dirtyRead
+ * buys no gas, so there's no reason its limit shouldn't be the full block
+ * ceiling), so this stays decoupled from a shape only `simulate`/`fire`/
+ * `submit` happen to have on hand. Those three callers simply pass
+ * `ctx.config?.autoGasCeiling` through unchanged. */
+export async function resolveCeiling(
+  ceilingOverride: number | undefined,
+  client: ChainClient,
+  chainId: string,
+): Promise<number> {
+  if (isSaneCeiling(ceilingOverride)) return ceilingOverride;
 
   const now = Date.now();
   const cached = ceilingCache.get(chainId);
@@ -366,7 +378,7 @@ async function runSimulate(
   const { runtime, resolver } = ctx;
   const { autoGasLimit } = definition.config;
   const client = runtime.createClient(runtime.getPactUrl(definition.config.chainId));
-  const ceiling = await resolveCeiling(ctx, client, definition.config.chainId);
+  const ceiling = await resolveCeiling(ctx.config?.autoGasCeiling, client, definition.config.chainId);
 
   const tx = buildTransaction(
     runtime,
@@ -593,7 +605,7 @@ async function runFire(
   const listenMs = ctx.config?.listenTimeoutMs ?? LISTEN_TIMEOUT_MS;
   const { chainId } = definition.config;
   const client = runtime.createClient(runtime.getPactUrl(chainId));
-  const ceiling = await resolveCeiling(ctx, client, chainId);
+  const ceiling = await resolveCeiling(ctx.config?.autoGasCeiling, client, chainId);
 
   const outcome = await submitTransaction(ctx, definition, signers, client, ceiling);
   if (!outcome.ok) {
@@ -666,7 +678,7 @@ async function runSubmit(
   const { runtime } = ctx;
   const { chainId } = definition.config;
   const client = runtime.createClient(runtime.getPactUrl(chainId));
-  const ceiling = await resolveCeiling(ctx, client, chainId);
+  const ceiling = await resolveCeiling(ctx.config?.autoGasCeiling, client, chainId);
 
   const outcome = await submitTransaction(ctx, definition, signers, client, ceiling);
   if (!outcome.ok) {
@@ -812,26 +824,52 @@ export type DirtyReadPlanResult = { ok: true; data: unknown } | { ok: false; err
  * decided a read should never consult the gas station.
  *
  * Builds the bare minimum transaction — `Pact.builder.execution(pactCode)` +
- * `setMeta({chainId})` + `setNetworkId` + an `addData` loop over `payload` —
- * with NO signer, NO gas meta, NO gas payer at all (mirrors `tx-size.ts`'s own
+ * `setMeta({chainId, gasLimit})` + `setNetworkId` + an `addData` loop over
+ * `payload` — with NO signer, NO gas PAYER at all (mirrors `tx-size.ts`'s own
  * `estimateTxSize`, which already proves the SDK's builder accepts a
  * zero-signer `createTransaction()` for an unrelated purpose). `dirtyRead` never
  * runs `buy-gas`/`redeem-gas`, so a read built and executed this way can never
  * hit the payable-module gate, regardless of the caller's own gas mode.
+ *
+ * `gasLimit` IS still set, deliberately — a REAL review finding caught an
+ * earlier version of this function omitting it entirely, which left
+ * `@kadena/client`'s own bare builder default (2500) in place. A `dirtyRead`
+ * buys no gas, so there's no COST to setting the limit as high as the real
+ * block ceiling, resolved via {@link resolveCeiling} exactly the way
+ * `simulate`/`fire`/`submit` resolve theirs — but Pact's local EXECUTION
+ * still enforces whatever limit the command carries, measured failure:
+ * `"Gas limit \"2500\" exceeded: 40001"` on one of Ouronet's own `URH_`-
+ * prefixed HEAVY-READ entrypoints (a real, routine 80,000-270,000+ gas scan,
+ * nowhere near 2500). The optional `ceilingOverride` lets a caller pass
+ * `ctx.config?.autoGasCeiling` through, same as every other caller of
+ * `resolveCeiling`; omitted, this still resolves to a live/fallback ceiling,
+ * never the SDK's own low default.
  */
 export async function dirtyReadPlan(
   runtime: ChainRuntime,
   chainId: string,
   pactCode: string,
   payload: Record<string, unknown>,
+  ceilingOverride?: number,
 ): Promise<DirtyReadPlanResult> {
+  const client = runtime.createClient(runtime.getPactUrl(chainId));
+  // A dirtyRead buys no gas, so the limit is free — resolved the SAME way
+  // `simulate`/`fire`/`submit` resolve theirs (`resolveCeiling`: an explicit
+  // override wins, else a live `client.getBlockGasLimit()`, else the static
+  // `AUTO_GAS_CEILING` fallback), NEVER left to `@kadena/client`'s own bare
+  // builder default (2500 — a real measured failure: Ouronet's own `URH_`/
+  // `URHC_`-prefixed HEAVY-READ entrypoints routinely need 80,000-270,000+
+  // gas just to execute, nowhere near covered by any fixed default). The
+  // step's own `config.gasLimit` is NOT what this resolves to on purpose —
+  // that figure is sized for the SUBMITTED write leg, an unrelated budget;
+  // a read gets the full ceiling because, again, it buys nothing.
+  const gasLimit = await resolveCeiling(ceilingOverride, client, chainId);
   const builder = runtime.Pact.builder.execution(pactCode) as PactBuilder;
-  builder.setMeta({ chainId }).setNetworkId(runtime.networkId);
+  builder.setMeta({ chainId, gasLimit }).setNetworkId(runtime.networkId);
   for (const [key, value] of Object.entries(payload)) {
     builder.addData(key, value);
   }
   const tx = builder.createTransaction();
-  const client = runtime.createClient(runtime.getPactUrl(chainId));
   const read = await client.dirtyRead(tx);
   if (read.result.status === "failure") {
     return { ok: false, error: read.result.error?.message ?? "dirty read failed" };

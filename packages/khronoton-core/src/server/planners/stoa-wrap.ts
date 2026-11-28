@@ -213,6 +213,7 @@ export const stoaWrapPlanner: StepPlanner = async (
       config.chainId,
       '(coin.get-balance (read-string "patron"))',
       { patron: patronAccount },
+      ctx.config?.autoGasCeiling,
     );
     if (!result.ok) {
       throw new Error(result.error ?? "coin.get-balance read failed");

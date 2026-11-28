@@ -1297,5 +1297,60 @@ describe(
 
       expect(getPactUrl).toHaveBeenCalledWith("2");
     });
+
+    it(
+      "sets a gasLimit well above the @kadena/client SDK's own bare default (2500) — regression " +
+        "for the real 'Gas limit \"2500\" exceeded' failure: a dirtyRead buys no gas, so the limit " +
+        "is free, but omitting it entirely left the SDK's own low default in place, which a " +
+        "genuinely heavy plan read (Ouronet's own URH_/URHC_-prefixed heavy-read entrypoints) " +
+        "blows straight through",
+      async () => {
+        dirtyRead.mockResolvedValueOnce({ result: { status: "success", data: [] } });
+
+        await dirtyReadPlan(mockRuntime, "0", "(x.URH_Heavy)", {});
+
+        const setMetaCall = findCall("setMeta");
+        const meta = setMetaCall?.args[0] as { gasLimit?: number } | undefined;
+        expect(meta?.gasLimit).toBeGreaterThan(2500);
+      },
+    );
+
+    it("falls back to AUTO_GAS_CEILING for the gasLimit when the client has no getBlockGasLimit (this fixture's own client)", async () => {
+      dirtyRead.mockResolvedValueOnce({ result: { status: "success", data: [] } });
+
+      await dirtyReadPlan(mockRuntime, "0", "(x.READ)", {});
+
+      const setMetaCall = findCall("setMeta");
+      const meta = setMetaCall?.args[0] as { gasLimit?: number } | undefined;
+      expect(meta?.gasLimit).toBe(AUTO_GAS_CEILING);
+    });
+
+    it("prefers a live client.getBlockGasLimit() value over the static AUTO_GAS_CEILING fallback", async () => {
+      dirtyRead.mockResolvedValueOnce({ result: { status: "success", data: [] } });
+      const getBlockGasLimit = vi.fn(async () => 150_000);
+      createClient.mockReturnValueOnce({
+        dirtyRead,
+        submit,
+        listen,
+        preflightRead,
+        getBlockGasLimit,
+      } as unknown as ReturnType<typeof createClient>);
+
+      await dirtyReadPlan(mockRuntime, "0", "(x.READ)", {});
+
+      const setMetaCall = findCall("setMeta");
+      const meta = setMetaCall?.args[0] as { gasLimit?: number } | undefined;
+      expect(meta?.gasLimit).toBe(150_000);
+    });
+
+    it("an explicit ceilingOverride argument wins outright over both the live fetch and the static fallback", async () => {
+      dirtyRead.mockResolvedValueOnce({ result: { status: "success", data: [] } });
+
+      await dirtyReadPlan(mockRuntime, "0", "(x.READ)", {}, 999_999);
+
+      const setMetaCall = findCall("setMeta");
+      const meta = setMetaCall?.args[0] as { gasLimit?: number } | undefined;
+      expect(meta?.gasLimit).toBe(999_999);
+    });
   },
 );

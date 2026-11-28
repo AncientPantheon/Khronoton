@@ -216,7 +216,7 @@ describe("stoaUnwrapPlanner", () => {
     expect(dirtyRead).not.toHaveBeenCalled();
   });
 
-  it("rejects when UR_AccountKadena returns a malformed (non k:/c:) target account", async () => {
+  it("rejects when UR_AccountStoa returns a malformed (non k:/c:) target account", async () => {
     dirtyRead.mockResolvedValueOnce({ result: { status: "success", data: "garbage" } });
 
     await expect(stoaUnwrapPlanner(makeStepRow(), makeCtx())).rejects.toThrow(
@@ -269,7 +269,7 @@ describe("stoaUnwrapPlanner", () => {
     expect(dirtyRead).not.toHaveBeenCalled();
   });
 
-  it("rejects when the UR_AccountKadena resolve read itself fails, never silently defaulting the target account", async () => {
+  it("rejects when the UR_AccountStoa resolve read itself fails, never silently defaulting the target account", async () => {
     dirtyRead.mockResolvedValueOnce({
       result: { status: "failure", error: { message: "resolve read exploded" } },
     });
@@ -308,7 +308,7 @@ describe("stoaUnwrapPlanner", () => {
   });
 
   it(
-    "both plan reads (UR_AccountKadena, coin.get-balance) NEVER call preflightRead, even when the step's own config is AUTO gas — regression for the bug where a plan read inherited the step's autoGasLimit and got routed through the full buy-gas pipeline, enforcing GAS_PAYER's payable-module whitelist on a pure read",
+    "both plan reads (UR_AccountStoa, coin.get-balance) NEVER call preflightRead, even when the step's own config is AUTO gas — regression for the bug where a plan read inherited the step's autoGasLimit and got routed through the full buy-gas pipeline, enforcing GAS_PAYER's payable-module whitelist on a pure read",
     async () => {
       dirtyRead
         .mockResolvedValueOnce({ result: { status: "success", data: "k:target" } })

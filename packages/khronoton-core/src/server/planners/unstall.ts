@@ -131,6 +131,7 @@ export const unstallPlanner: StepPlanner = async (
     config.chainId,
     `(${fvt}.URH_FvtStalePresentUsers (read-string "fvt-id"))`,
     { "fvt-id": fvtId },
+    ctx.config?.autoGasCeiling,
   );
   if (!staleReadResult.ok) {
     throw new Error(staleReadResult.error ?? "URH_FvtStalePresentUsers read failed");

@@ -83,6 +83,79 @@ the Gate 1/2 write-leg failure either.
 - The separate `$read` planner-param request (`docs/work/inject-fanout/HANDOFF.md`) — unrelated
   and unchanged.
 
+## Follow-on fix (0.27.0): `dirtyReadPlan` omitted `gasLimit` entirely + a stale member rename
+
+0.26.0 shipped the Talos routing + `dirtyReadPlan` fixes above and genuinely closed the gas-buy
+failure — confirmed by the hub's own follow-up measurement. That same measurement then exposed two
+NEW, narrower defects, both inside the code 0.26.0 just added:
+
+**Bug A — `dirtyReadPlan` never set `gasLimit` at all.** Its `setMeta` call was
+`{ chainId }` only. `@kadena/client`'s own builder defaults an omitted `gasLimit` to **2500** —
+and Pact's LOCAL EXECUTION still enforces whatever limit a command declares even though a
+`dirtyRead` buys no gas (the limit bounds execution, not payment). Measured failure:
+`"Gas limit \"2500\" exceeded: 40001"` on every `ouronet.aqp-unstall` step. Ouronet's own `URH_`/
+`URHC_`-prefixed entrypoints are HEAVY READS by convention — the hub measured all five real vault
+scans against mainnet (`gasLimit: 2000000`, `preflight: false`) at 85,025-266,061 gas, nowhere
+near 2500, and no fixed default could ever safely cover an inherently-growing scan. The step's own
+`config.gasLimit` was never the right value to reach for either (reachable, per the handoff, since
+`dirtyReadPlan`'s own signature only took `(runtime, chainId, pactCode, payload)`) — that figure is
+sized for the SUBMITTED write leg, a different, unrelated budget.
+
+**Why `stoa-wrap.ts`/`stoa-unwrap.ts` never exposed this:** `(try false (coin.get-balance ...))`
+costs ~4 gas — comfortably under 2500 by luck, not by design. The planner-level unit tests across
+all four `dirtyReadPlan`-using planners never caught it either, confirmed by reading them: none
+asserted anything about the built transaction's `gasLimit` — only on `dirtyRead`'s call count and
+the resolved `.data`/`.error`.
+
+**Fix:** `dirtyReadPlan` now resolves its `gasLimit` via the EXISTING `resolveCeiling` helper —
+the exact same one `runSimulate`/`runFire`/`runSubmit` already use to size the ceiling for a real
+simulate/fire/submit (explicit override → cached recent value → live
+`client.getBlockGasLimit()` → `AUTO_GAS_CEILING` static fallback) — since a dirtyRead buys no gas,
+there is no cost to sizing it at the full block ceiling rather than any measured/guessed figure.
+`resolveCeiling`'s own signature changed from `(ctx: ExecutorCtx, client, chainId)` to
+`(ceilingOverride: number | undefined, client, chainId)`, decoupling it from a whole `ExecutorCtx`
+object `dirtyReadPlan` doesn't have (no resolver, no step `config`) — its 4 existing callers (3 in
+`executor.ts`, 1 in `resolvers.ts`'s `resolveSingleTxGasGuard`, which used to construct a
+throwaway `ExecutorCtx` object solely to satisfy the old signature) now pass
+`ctx.config?.autoGasCeiling`/`opts.config?.autoGasCeiling` directly. `dirtyReadPlan` itself gained
+an optional 5th `ceilingOverride?: number` parameter; every one of its 5 call sites across the 4
+planner files now passes `ctx.config?.autoGasCeiling` through, same as every other
+ceiling-aware call in those same files (e.g. `unstall.ts`'s own `splitPlan` ceiling).
+
+**Bug B — `stoa-unwrap.ts` called a renamed, non-existent member.**
+`(ouronet-ns.DALOS.UR_AccountKadena (read-string "patron"))` — renamed to `UR_AccountStoa` in
+Ouronet's own Kadena->Stoa sweep; verified live that `UR_AccountStoa` resolves and
+`UR_AccountKadena` does not (`"Module ouronet-ns.DALOS has no such member: UR_AccountKadena"`).
+OuronetUI's own `staleNames.ts:110` carries a redirect entry for exactly this rename; this planner
+never did. This is a RESOLUTION error (the member genuinely doesn't exist), not a Pact runtime
+error — `try` cannot catch it, so `ouronet.stoa-unwrap` has never worked against a live chain
+until this rename. Fixed: every occurrence (the pactCode string, two doc comments, three test
+descriptions) renamed to `UR_AccountStoa`.
+
+### Acceptance criteria (follow-on fix)
+
+1. ✅ `dirtyReadPlan` sets a `gasLimit` resolved via the same `resolveCeiling` path
+   `simulate`/`fire`/`submit` use — never the SDK's own bare 2500 default, regardless of whether a
+   caller passes its own `ceilingOverride`.
+2. ✅ A dedicated regression test proves the resolved `gasLimit` is well above 2500; further tests
+   prove the live-`getBlockGasLimit`-preferred-over-fallback and explicit-override-wins-outright
+   branches of the SAME resolution path `dirtyReadPlan` now shares with the write path.
+3. ✅ `stoa-unwrap.ts` calls `UR_AccountStoa`, not `UR_AccountKadena`, everywhere.
+4. ✅ Full suite green (1654/1654, stable across repeat runs), `tsc`/build clean.
+
+Reviewed via nectar (single focused correctness pass — this follow-on is a narrow, well-contained
+fix building directly on an already-fully-reviewed 0.26.0 change, not new business logic): no
+findings. Explicitly re-verified: all 4 `resolveCeiling` call sites pass a genuine
+`number | undefined`, never a stale `ExecutorCtx`; `dirtyReadPlan` resolves `gasLimit` BEFORE
+`setMeta` and reuses the SAME constructed `client` for both the ceiling resolution and the final
+`dirtyRead` call (never two divergent client instances); `resolvers.ts`'s simplified call site
+still type-checks with no leftover unused `ExecutorCtx`/`ChainRuntime`/`KeyResolver` imports; every
+one of the 5 planner call sites passes `ctx.config?.autoGasCeiling` specifically (never a
+copy-pasted wrong field, never omitted); `UR_AccountKadena` is genuinely gone from every file in
+the planners directory; and the new gasLimit tests' fixtures genuinely differ in `getBlockGasLimit`
+presence/absence across cases, with `__clearCeilingCacheForTests()` already called in this file's
+`beforeEach` preventing cross-test cache leakage.
+
 ## Acceptance criteria
 
 1. ✅ `unstall.ts`/`inject.ts`/`evict.ts`'s write legs route through `TS02-C3` with the

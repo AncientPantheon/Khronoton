@@ -289,13 +289,8 @@ function resolveExec(opts: FireOpts): ExecFn {
  */
 async function resolveSingleTxGasGuard(fired: CodexTxDefinition, opts: FireOpts): Promise<number> {
   const chainId = fired.config.chainId;
-  const ctx: ExecutorCtx = {
-    runtime: opts.runtime as ChainRuntime,
-    resolver: opts.resolver as KeyResolver,
-    config: opts.config,
-  };
   const client = opts.runtime!.createClient(opts.runtime!.getPactUrl(chainId));
-  const ceiling = await resolveCeiling(ctx, client, chainId);
+  const ceiling = await resolveCeiling(opts.config?.autoGasCeiling, client, chainId);
   return maxSimulatedGasAtLimit(ceiling);
 }
 
