@@ -4,6 +4,44 @@ All notable changes to `@ancientpantheon/khronoton-core`.
 
 The engine's pre-extraction history lives in the AncientHoldings hub, whose inline scheduler ("Cronoton") this package extracts and generalises.
 
+## 0.27.1 — 2026-11-29
+
+**PATCH — `ChainedBuilder`'s read-only Raw JSON pane neither scrolled vertically nor wrapped long lines, found on a live 65+-line cronoton (`OuroMinterStageTwoV2`) immediately after 0.25.0 gave the pane its CodeMirror gutter.**
+
+**Bug 1 — no vertical scroll:** `RawJsonCodeMirror.tsx` passed only `height={resolvedHeight}`
+to `<CodeMirror>`. Confirmed by reading `@uiw/react-codemirror`'s own source directly (not
+guessed): that prop only injects a THEME rule (`EditorView.theme({'&': {height}})`) targeting
+the internal `.cm-editor` node — it never sets an inline style on the wrapper `<div>` the
+library itself renders. Without an inline height, that wrapper's own height is `auto`, and a
+percentage height resolves to `auto` against a non-definite ancestor per CSS — so `.cm-editor`
+grew to fit the ENTIRE document instead of being bounded, and `RawJsonViewer.tsx`'s
+`overflow: "hidden"` wrapper then clipped the overflow instead of scrolling it. A short
+Pact-code snippet never grows large enough to expose this; a full cronoton's raw JSON always
+does (`PactCodeMirror.tsx` has the same latent gap, flagged as a backlog note — out of scope
+since it was never reported as a visible bug). Fixed: `style={{ height: resolvedHeight }}`
+added alongside the existing `height` prop — `style` is confirmed absent from the library's
+own excluded-prop list, so it flows straight through to the wrapper `<div>` via its `other`
+spread, giving it the definite height the percentage math needs.
+
+**Bug 2 — no line wrapping:** a step's ~1000-char `pactCode` string (one JSON line) overflowed
+horizontally with no scrollbar, silently cut off — no extension anywhere set
+`EditorView.lineWrapping`. Fixed: `extensions` now built via a new exported
+`buildRawJsonEditorExtensions()` (`[json(), EditorView.lineWrapping]`), mirroring
+`PactCodeMirror.tsx`'s existing `buildPactEditorExtensions()` precedent exactly (stable
+module-level array, avoiding an unnecessary CodeMirror `StateEffect.reconfigure`).
+
+New `RawJsonCodeMirror.test.ts` (plain `.ts`, same jsdom-safe boundary as
+`PactCodeMirror.test.ts`) proves the extensions array carries `EditorView.lineWrapping` and
+stays a stable reference. The `style`/height half of the fix has no direct test — CodeMirror
+cannot be mounted/measured under jsdom at all, the same documented constraint this pane's test
+suite already works within. Reviewed via nectar (single focused correctness pass,
+proportionate to a small, well-contained fix): no findings — independently re-derived the
+`style`-prop reasoning straight from the library's source rather than trusting the brief,
+confirmed `resolvedHeight` is computed once and used identically in both props, confirmed the
+fix stays entirely inside the lazy-loaded CodeMirror path with zero change to the
+SSR/jsdom-safety fallback contract, and confirmed no stale doc comments elsewhere now assert
+something false about this pane. **1658 specs pass.**
+
 ## 0.27.0 — 2026-11-28
 
 **MINOR — follow-on fix for 0.26.0: `dirtyReadPlan` never set a `gasLimit` at all (silently defaulting to the SDK's own bare 2500, far below what Ouronet's own heavy-read entrypoints need), and `stoa-unwrap.ts` called a renamed, non-existent core member.**
