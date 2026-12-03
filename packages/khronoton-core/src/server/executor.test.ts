@@ -340,7 +340,38 @@ describe("executeCodexTransaction — simulate mode", () => {
     expect(res.ok).toBe(false);
     expect(res.error).toMatch(/boom/);
     expect(submit).not.toHaveBeenCalled();
+    // A genuine (non-gas) failure must NEVER surface a numeric gasUsed —
+    // every planner sharing the "numeric gasUsed = needs splitting" fan-out
+    // contract (evictPlanner/unstallPlanner/injectPlanner) rethrows as a
+    // real error whenever gasUsed is anything but a number.
+    expect(res.mode === "simulate" && res.gasUsed).toBeUndefined();
   });
+
+  it(
+    "an AUTO-gas simulate whose tx exhausts its OWN ceiling-capped gasLimit mid-execution surfaces the metered gas as a numeric gasUsed on the ok:false result — regression for a confirmed bug where this signal was UNREACHABLE for any over-ceiling combined transaction, silently throwing in evictPlanner/unstallPlanner/injectPlanner instead of fanning out",
+    async () => {
+      // AUTO-gas builds the tx AT the ceiling (AUTO_GAS_CEILING here, no
+      // getBlockGasLimit on this fixture's client — see the ceiling tests
+      // below), so a transaction whose REAL cost exceeds the ceiling
+      // exhausts its own declared gasLimit INSIDE preflightRead itself and
+      // comes back as `result.status === "failure"`, never as a
+      // successfully-metered `gas` figure above the ceiling — measured
+      // live: `Gas limit "2000000" exceeded: 2020914`.
+      preflightRead.mockResolvedValue({
+        result: { status: "failure", error: { message: 'Gas limit "2000000" exceeded: 2020914' } },
+      });
+      const res = await executeCodexTransaction(
+        baseDef({
+          config: { chainId: "0", gasPrice: 0, gasLimit: 1000, autoGasLimit: true, ttl: 600 },
+        }),
+        "simulate",
+        ctx,
+      );
+      expect(res.ok).toBe(false);
+      expect(res.mode === "simulate" && res.gasUsed).toBe(2020914);
+      expect(res.error).toMatch(/Gas limit "2000000" exceeded: 2020914/);
+    },
+  );
 
   it("simulate terminalIntent is always null even for a one-time entry", async () => {
     const res = await executeCodexTransaction(

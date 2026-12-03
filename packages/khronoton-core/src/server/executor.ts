@@ -299,6 +299,41 @@ function dirtyReadError(result: { error?: { message?: string } }): string {
 }
 
 /**
+ * Parse the metered gas figure out of Pact's own gas-exhaustion message —
+ * e.g. `Gas limit "2000000" exceeded: 2020914` (measured live, see
+ * docs/work/aqp-evict-fanout-over-ceiling/design.md) — returned when a
+ * transaction's REAL cost exceeds its own declared `gasLimit` mid-execution.
+ *
+ * Why this matters: for an AUTO-gas transaction, `buildTransaction` declares
+ * `gasLimit` AT the resolved block ceiling (see `runSimulate`'s own `ceiling`
+ * usage). A transaction whose real cost exceeds the ceiling therefore
+ * exhausts its OWN gasLimit INSIDE the preflight/dirtyRead call itself and
+ * comes back via `result.status === "failure"` — never via the separate
+ * `gasUsed > ceiling` branch below, which requires the transaction to have
+ * been successfully METERED past the ceiling, something a gasLimit-capped
+ * execution can never allow to happen. Every planner that fans out on a
+ * numeric `gasUsed` on an `{ok:false}` result (`evictPlanner`,
+ * `unstallPlanner`, `injectPlanner` — all three read this as their shared
+ * "needs splitting" signal) was reading this exact case as a genuine,
+ * non-split-triggering failure for exactly this reason: the signal was
+ * UNREACHABLE for any over-ceiling combined transaction, so it threw
+ * instead of fanning out. Parsing the real figure out of the failure
+ * message keeps that existing shared contract true for this case too,
+ * rather than teaching each of the three planners its own ad hoc parsing.
+ *
+ * Returns `undefined` (never throws, never guesses) for any other failure
+ * message — a genuine chain-level/Pact-execution error must keep rethrowing
+ * as a real error, never get silently reinterpreted as "needs splitting".
+ */
+function parseGasExceededAmount(message: string | undefined): number | undefined {
+  if (!message) return undefined;
+  const match = /Gas limit "\d+" exceeded:\s*(\d+)/.exec(message);
+  if (!match) return undefined;
+  const n = Number(match[1]);
+  return Number.isFinite(n) ? n : undefined;
+}
+
+/**
  * The AUTO-gas calibration call, shared by `runSimulate`'s preview and
  * `submitTransaction`'s real declaration — a review finding caught these
  * two independently constructing the identical `declareGasLimit` call,
@@ -415,10 +450,17 @@ async function runSimulate(
     : await client.dirtyRead(await signTransaction(runtime, resolver, signers, tx));
 
   if (simulation.result.status === "failure") {
+    const error = dirtyReadError(simulation.result);
     return {
       ok: false,
       mode: "simulate",
-      error: dirtyReadError(simulation.result),
+      error,
+      // Present ONLY when this failure is Pact's own gas-exhaustion message
+      // (see parseGasExceededAmount's own doc) — restores the "needs
+      // splitting" fan-out signal for an over-ceiling AUTO-gas transaction,
+      // which this failure branch would otherwise swallow as a genuine,
+      // non-split-triggering error.
+      gasUsed: parseGasExceededAmount(error),
       rawResult: simulation.result,
       terminalIntent: null,
     };

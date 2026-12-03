@@ -376,4 +376,44 @@ describe("evictPlanner", () => {
     expect(legs[0].pactCode).toContain("ouronet-ns.TS02-C3.AQP-EVCT|CC_EvictSingleReward");
     expect(legs[0].pactCode).not.toContain("ouronet-ns.AQP-EVCT.CC_EvictSingleReward");
   });
+
+  it(
+    "fans out when the combined CC_FullEvictRewards exceeds the AUTO-gas block ceiling and exhausts its own ceiling-capped gasLimit mid-execution — regression for a confirmed bug where this exact case (measured live: 2,015,710-2,020,914 gas against a 2,000,000 ceiling) threw instead of splitting, because the executor's failure branch never surfaced a numeric gasUsed for an over-ceiling AUTO-gas transaction",
+    async () => {
+      const plan = [
+        { beneficiary: "k:ben-1", "score-entity-type": { int: 1 }, "score-entity-id": "se-1", "reward-dptf-id": "dptf-1" },
+      ];
+      dirtyRead.mockResolvedValueOnce({ result: { status: "success", data: plan } });
+      // AUTO-gas: the full-evict probe goes through preflightRead (never
+      // dirtyRead), and a combined evict over the ceiling exhausts its OWN
+      // ceiling-capped gasLimit INSIDE preflightRead itself — `result.status
+      // === "failure"`, never a successfully-metered `gas` figure. This is
+      // the exact shape measured live against OuroLpFarm/SubsidiaryTreasury/
+      // CustodiansVault.
+      preflightRead.mockResolvedValueOnce({
+        result: { status: "failure", error: { message: 'Gas limit "2000000" exceeded: 2015710' } },
+      });
+
+      const { legs } = normalizePlannerResult(
+        await evictPlanner(
+          makeStepRow({
+            config_json: JSON.stringify({ chainId: "0", gasPrice: 0, gasLimit: 1000, autoGasLimit: true, ttl: 600 }),
+          }),
+          makeCtx(),
+        ),
+      );
+
+      expect(legs).toHaveLength(1);
+      expect(legs[0].pactCode).toContain("CC_EvictSingleReward");
+      expect(legs[0].payload).toEqual({
+        patron: "k:patron",
+        executor: "Ѻ.executor-1",
+        "fvt-id": "fvt-1",
+        beneficiary: "k:ben-1",
+        "score-entity-type": 1,
+        "score-entity-id": "se-1",
+        "reward-dptf-id": "dptf-1",
+      });
+    },
+  );
 });

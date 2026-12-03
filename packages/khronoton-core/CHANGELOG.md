@@ -4,6 +4,67 @@ All notable changes to `@ancientpantheon/khronoton-core`.
 
 The engine's pre-extraction history lives in the AncientHoldings hub, whose inline scheduler ("Cronoton") this package extracts and generalises.
 
+## 0.28.1 — 2026-12-03
+
+**PATCH — the shared "needs splitting" fan-out signal (`evictPlanner`/`unstallPlanner`/`injectPlanner`) was unreachable for any AUTO-gas transaction whose real cost exceeds the block ceiling, so an over-ceiling combined evict threw instead of fanning out.**
+
+**Proven live** (`VaultRewardsEvictor.json`, 0.28.0, signed `/local` true mode): the
+0.28.0 ownership fix is correct (0 ownership errors, 10/13 steps green), but 3 steps
+fail on the gas ceiling, not ownership — each is the COMBINED `CC_FullEvictRewards`,
+~0.5-1% over the 2,000,000 block ceiling:
+
+    Step 1  OuroLpFarm-x_P-KU2bWWt9         Gas limit "2000000" exceeded: 2020914
+    Step 2  SubsidiaryTreasury-x_P-KU2bWWt9 Gas limit "2000000" exceeded: 2015710
+    Step 13 CustodiansVault-ps_bB-76OYCJ    Gas limit "2000000" exceeded: 2011781
+
+**Root cause:** `evictPlanner` (and, via the identical shared executor code path,
+`unstallPlanner`/`injectPlanner`) fans out only when a failed simulate carries a
+numeric `gasUsed`. For an AUTO-gas transaction, `runSimulate` builds the tx with
+its `gasLimit` declared AT the resolved block ceiling — so a transaction whose real
+cost exceeds the ceiling exhausts its OWN declared gasLimit INSIDE the
+preflight/dirtyRead call itself, which Pact reports as `result.status === "failure"`
+with a message like `Gas limit "2000000" exceeded: 2020914` — never as a
+successfully-metered `gas` figure above the ceiling (that's a separate, already-
+working branch). The failure branch returned `{ok:false, error, ...}` with no
+`gasUsed` at all, so the fan-out signal was UNREACHABLE for this exact case — every
+planner sharing this contract threw instead of splitting.
+
+**Fixed:** new `parseGasExceededAmount(message)` in `executor.ts` parses the metered
+gas figure straight out of Pact's own fixed error-message shape
+(`/Gas limit "\d+" exceeded:\s*(\d+)/`, `undefined` for any other message, so a
+genuine failure keeps rethrowing as a real error). `runSimulate`'s failure branch
+now surfaces `gasUsed: parseGasExceededAmount(error)` alongside the existing error
+string. Fixed once in the executor (Option B from the report) rather than in each
+planner separately, since the "numeric `gasUsed` = needs splitting" contract is
+shared by all three. Scope deliberately limited to `runSimulate` — `submitTransaction`
+has an identical-looking branch, but every planner's fan-out decision is made
+exclusively via `"simulate"` mode, and no caller inspects a `"submit"`-mode error for
+this pattern, so extending it would be a type change with zero current consumer.
+
+A true end-to-end regression test (`evict.test.ts`) proves `evictPlanner` now
+returns a fanned-out `CC_EvictSingleReward` leg instead of throwing for the exact
+measured failure shape — confirmed red against the pre-fix logic first (reverted the
+fix, watched it throw `Gas limit "2000000" exceeded: 2015710` exactly as measured
+live), then green. A direct `executor.test.ts` regression test covers the same
+case in isolation, plus a non-regression assertion that a genuine (non-gas) failure
+still leaves `gasUsed` `undefined`.
+
+Reviewed via nectar (single focused correctness pass, proportionate to a shared
+executor-level change affecting three planners' fan-out behavior): no functional
+findings — confirmed the regex can't be tricked by any other "exceeded"-containing
+message in the codebase, confirmed the already-working `gasUsed > ceiling` branch is
+untouched, confirmed `unstall.ts`/`inject.ts`'s own consumption is structurally
+unaffected, confirmed no caller inspects a submit-mode result for this pattern, and
+independently re-traced (not just trusted) that the new end-to-end test would
+genuinely throw without the fix. One doc nit caught and closed: the new code
+comment's design-doc citation pointed at a file that didn't exist yet — created.
+
+**Explicitly out of scope (Option C, per the report):** a leg that is ITSELF over
+the ceiling needs real slicing (`AQP-EVCT::URHC_BuildEvictSlicePlan`/
+`CCp_EvictMultiRewards`) — not needed for the 3 vaults this fix targets, but will be
+needed for a future large vault (e.g. `OuroLpFarm`'s own 22-leg/~5M-gas plan READ,
+already flagged separately). **1664 specs pass.**
+
 ## 0.28.0 — 2026-12-03
 
 **MINOR — breaking addition to `ouronet.aqp-evict`'s params contract: `executor` is now a required field, no longer derived from the step's signer.**
