@@ -4,6 +4,59 @@ All notable changes to `@ancientpantheon/khronoton-core`.
 
 The engine's pre-extraction history lives in the AncientHoldings hub, whose inline scheduler ("Cronoton") this package extracts and generalises.
 
+## 0.27.2 — 2026-12-03
+
+**PATCH — `ouronet.aqp-evict`'s plan read validated the WRONG shape, rejecting every real non-empty plan `URHC_BuildEvictPlans` ever returned.**
+
+**Symptom, measured on a live dry run** (`VaultRewardsEvictor.json`): every step with
+an outstanding plan failed with `"URHC_BuildEvictPlans returned a malformed plan
+entry (expected string beneficiary/scoreEntityId/rewardDptfId and an integer
+scoreEntityType)"`, while steps whose plan happened to be empty read "ok 0 legs" —
+looking healthy for the wrong reason.
+
+**Root cause:** `isWellFormedEvictLeg` demanded camelCase keys
+(`scoreEntityType`/`scoreEntityId`/`rewardDptfId`) and a bare JS number for the score
+type. The real on-chain response uses Pact's own canonical JSON encoding — kebab-case
+keys and `{"int": n}` for an integer — confirmed live against mainnet block 798788
+(`"score-entity-type":{"int":3}`, not `scoreEntityType:3`). Only `beneficiary`
+matched by accident. `data.every(isWellFormedEvictLeg)` is vacuously `true` on an
+empty array, which is exactly why 5 of 13 steps in the reported dry run looked
+healthy while this planner had never once accepted a real leg in production. This
+was the planner's own bug, not the contract's — kebab-case keys and `{"int":n}` are
+Pact's own encoding and the Ouronet convention; `AQP-EVCT` itself is correct.
+
+**Fixed:** `isWellFormedEvictLeg` (a pure type guard) replaced with
+`unwrapPactInt`/`normalizeEvictPlanEntry`, which map kebab → camel and unwrap Pact's
+`{int:n}` encoding at the boundary instead of merely gatekeeping the wrong shape.
+Same fail-closed, all-or-nothing semantics preserved (one malformed entry still
+rejects the whole plan). `pool-id`/`claimable` are read-but-never-touched —
+`claimable` specifically is never parsed as a JS number, since it carries up to 24
+decimal digits, past `Number`'s safe precision. The two WRITE legs
+(`CC_FullEvictRewards`/`CC_EvictSingleReward`) were already sending correct
+kebab-case payload keys — only the READ-side validation was wrong.
+
+Every fixture across `evict.test.ts` and the 3 other files that drive the real
+`evictPlanner` end-to-end (`runs-driver.test.ts`, `execute.test.ts`,
+`steps.test.ts`) had been quietly encoding the SAME wrong shape as "expected" —
+exactly how this escaped review — now corrected to the real kebab/`{int:n}` shape,
+plus a new test using a fixture captured verbatim from the live mainnet read
+(including the two ignored extra fields, proving tolerance of unconsumed data).
+`unstall.ts`/`inject.ts`/`stoa-unwrap.ts` were checked and confirmed to have no
+analogous bug (none of their own chain reads return a nested, kebab-keyed object).
+
+Reviewed via nectar (single focused correctness pass): one LOW caught — a comment
+in `stoa-unwrap.ts` still cross-referenced the removed `isWellFormedEvictLeg` by
+name; updated to `normalizeEvictPlanEntry`. All other checks (the int-unwrap
+logic's edge cases, fail-closed semantics, no field leakage, fixture accuracy,
+extra-field tolerance, the `unstall.ts`/`inject.ts` sweep) came back clean.
+
+**Explicitly out of scope, per the report:** a separate contract-side defect on one
+step (ships fixed upstream as Ouronet PureV58, not ours to fix); and the gas-ceiling/
+slicing concern for a real vault's full-evict transaction (a single leg can need
+~5,000,000 gas, over StoaChain's ~2,000,000 block ceiling — `URHC_BuildEvictSlicePlan`/
+`CCp_EvictMultiRewards` exist for this, flagged by the reporter, not prescribed, left
+for a future pass). **1659 specs pass.**
+
 ## 0.27.1 — 2026-11-29
 
 **PATCH — `ChainedBuilder`'s read-only Raw JSON pane neither scrolled vertically nor wrapped long lines, found on a live 65+-line cronoton (`OuroMinterStageTwoV2`) immediately after 0.25.0 gave the pane its CodeMirror gutter.**

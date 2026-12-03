@@ -635,7 +635,7 @@ describe("driveRunOnce — end-to-end with the real registered ouronet.aqp-evict
       .mockResolvedValueOnce({
         result: {
           status: "success",
-          data: [{ beneficiary: "k:ben-1", scoreEntityType: 1, scoreEntityId: "se-1", rewardDptfId: "dptf-1" }],
+          data: [{ beneficiary: "k:ben-1", "score-entity-type": { int: 1 }, "score-entity-id": "se-1", "reward-dptf-id": "dptf-1" }],
         },
       })
       // Under AUTO_GAS_CEILING (2_000_000) — the full-evict probe succeeds.
@@ -666,10 +666,14 @@ describe("driveRunOnce — end-to-end with the real registered ouronet.aqp-evict
     const runId = createRun({ codexCronotonId: "cc-1", stepCount: 1 }, { db });
 
     const plan = [
-      { beneficiary: "k:ben-1", scoreEntityType: 1, scoreEntityId: "se-1", rewardDptfId: "dptf-1" },
-      { beneficiary: "k:ben-2", scoreEntityType: 3, scoreEntityId: "se-2", rewardDptfId: "dptf-2" },
-      { beneficiary: "k:ben-3", scoreEntityType: 1, scoreEntityId: "se-3", rewardDptfId: "dptf-3" },
+      { beneficiary: "k:ben-1", "score-entity-type": { int: 1 }, "score-entity-id": "se-1", "reward-dptf-id": "dptf-1" },
+      { beneficiary: "k:ben-2", "score-entity-type": { int: 3 }, "score-entity-id": "se-2", "reward-dptf-id": "dptf-2" },
+      { beneficiary: "k:ben-3", "score-entity-type": { int: 1 }, "score-entity-id": "se-3", "reward-dptf-id": "dptf-3" },
     ];
+    // The UNWRAPPED expectation each leg's payload must carry — proves
+    // normalization actually strips the `{int:n}` wrapper, matching
+    // evict.test.ts's own equivalent fixture.
+    const expectedScoreEntityType = [1, 3, 1];
     dirtyRead
       .mockResolvedValueOnce({ result: { status: "success", data: plan } })
       // Over AUTO_GAS_CEILING (2_000_000) — triggers runSimulate's own
@@ -695,9 +699,9 @@ describe("driveRunOnce — end-to-end with the real registered ouronet.aqp-evict
         executor: `k:${PUB_A}`,
         "fvt-id": "fvt-e2e-3",
         beneficiary: plan[i].beneficiary,
-        "score-entity-type": plan[i].scoreEntityType,
-        "score-entity-id": plan[i].scoreEntityId,
-        "reward-dptf-id": plan[i].rewardDptfId,
+        "score-entity-type": expectedScoreEntityType[i],
+        "score-entity-id": plan[i]["score-entity-id"],
+        "reward-dptf-id": plan[i]["reward-dptf-id"],
       });
     });
     // 4, not 3: the planner's own `full-evict` simulate probe signs too, on
@@ -729,7 +733,7 @@ describe("driveRunOnce — end-to-end with the real registered ouronet.aqp-evict
       .mockResolvedValueOnce({
         result: {
           status: "success",
-          data: [{ beneficiary: "k:ben-1", scoreEntityType: 1, scoreEntityId: "se-1", rewardDptfId: "dptf-1" }],
+          data: [{ beneficiary: "k:ben-1", "score-entity-type": { int: 1 }, "score-entity-id": "se-1", "reward-dptf-id": "dptf-1" }],
         },
       })
       // A genuine chain-level/Pact-execution failure — no numeric `gasUsed`
@@ -789,7 +793,7 @@ describe("driveRunOnce — a 2-step run chains TWO DIFFERENT real registered pla
       .mockResolvedValueOnce({
         result: {
           status: "success",
-          data: [{ beneficiary: "k:ben-chain", scoreEntityType: 1, scoreEntityId: "se-chain", rewardDptfId: "dptf-1" }],
+          data: [{ beneficiary: "k:ben-chain", "score-entity-type": { int: 1 }, "score-entity-id": "se-chain", "reward-dptf-id": "dptf-1" }],
         },
       })
       .mockResolvedValueOnce({ result: { status: "success", data: null }, gas: 50_000 });

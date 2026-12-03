@@ -4,6 +4,17 @@
  * `resolver` mocks mirror `runs-driver.test.ts`'s own `makeRuntime`/
  * `makeResolver` fixture style, since this planner drives through the SAME
  * real `executeCodexTransaction` machinery those tests already exercise.
+ *
+ * Every `URHC_BuildEvictPlans` fixture below uses Pact's REAL canonical JSON
+ * shape — kebab-case keys (`score-entity-type`, never `scoreEntityType`) and
+ * an integer wrapped as `{"int": n}`, never a bare JS number — not the
+ * planner's internal camelCase/bare-number convenience shape. This matters:
+ * every one of these fixtures used to be written in the WRONG (camelCase,
+ * bare-number) shape, which happened to match the planner's own
+ * (incorrectly written) validator, so the whole suite passed green while
+ * the real contract's every non-empty plan was being rejected live. See
+ * `REAL_MAINNET_PLAN_ENTRY` below, captured verbatim from a live read
+ * against mainnet block 798788.
  */
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -90,6 +101,25 @@ function makeStepRow(over: Partial<CodexCronotonStepRow> = {}): CodexCronotonSte
   };
 }
 
+/**
+ * Captured verbatim (field names/encoding, not the exact account strings —
+ * those are stand-ins for display-garbled unicode in the original capture)
+ * from a live `URHC_BuildEvictPlans` read against mainnet block 798788, via
+ * `(take 1 (ouronet-ns.AQP-EVCT.URHC_BuildEvictPlans "OuroLpFarm-x_P-KU2bWWt9"))`.
+ * `pool-id`/`claimable` are real fields on the response that `evictPlanner`
+ * never reads (neither is an arg to `CC_FullEvictRewards`/
+ * `CC_EvictSingleReward`) — kept here to prove normalization tolerates and
+ * ignores unconsumed extra fields, exactly as a real response will have them.
+ */
+const REAL_MAINNET_PLAN_ENTRY = {
+  "pool-id": "DHOuroLp-mRAo7_KLqsJI",
+  claimable: { decimal: "1.114356745471294794429032" },
+  "score-entity-type": { int: 3 },
+  "reward-dptf-id": "OURO-8Nh-JO8JO4F5",
+  beneficiary: "k:beneficiary-real",
+  "score-entity-id": "T|BronzeSnakePower--real-entity-id",
+};
+
 beforeEach(() => {
   vi.clearAllMocks();
   currentClient = { dirtyRead, preflightRead, submit: vi.fn(), listen: vi.fn() };
@@ -108,10 +138,34 @@ describe("evictPlanner", () => {
     expect(dirtyRead).toHaveBeenCalledTimes(1);
   });
 
+  it(
+    "accepts a REAL on-chain plan entry — kebab-case keys and Pact {int:n} encoding, captured live from mainnet (block 798788) — proving the shape fix works end to end, not just against a vacuously-true empty array",
+    async () => {
+      dirtyRead
+        .mockResolvedValueOnce({ result: { status: "success", data: [REAL_MAINNET_PLAN_ENTRY] } })
+        .mockResolvedValueOnce({ result: { status: "success", data: null }, gas: 50000 });
+
+      const { legs } = normalizePlannerResult(await evictPlanner(makeStepRow(), makeCtx()));
+
+      expect(legs).toHaveLength(1);
+      expect(legs[0].pactCode).toBe(
+        '(ouronet-ns.TS02-C3.AQP-EVCT|CC_FullEvictRewards (read-string "patron") (read-string "executor") (read-string "fvt-id"))',
+      );
+      expect(legs[0].payload).toEqual({
+        patron: "k:patron",
+        executor: `k:${PUB_A}`,
+        "fvt-id": "fvt-1",
+      });
+    },
+  );
+
   it("returns exactly one leg (CC_FullEvictRewards) when the full-evict simulation succeeds under the gas ceiling", async () => {
     dirtyRead
       .mockResolvedValueOnce({
-        result: { status: "success", data: [{ beneficiary: "k:ben-1", scoreEntityType: 1, scoreEntityId: "se-1", rewardDptfId: "dptf-1" }] },
+        result: {
+          status: "success",
+          data: [{ beneficiary: "k:ben-1", "score-entity-type": { int: 1 }, "score-entity-id": "se-1", "reward-dptf-id": "dptf-1" }],
+        },
       })
       .mockResolvedValueOnce({ result: { status: "success", data: null }, gas: 50000 });
 
@@ -137,10 +191,14 @@ describe("evictPlanner", () => {
 
   it("fans out to one CC_EvictSingleReward leg per plan entry when the full-evict probe refuses as unmineable (gasUsed over the ceiling)", async () => {
     const plan = [
-      { beneficiary: "k:ben-1", scoreEntityType: 1, scoreEntityId: "se-1", rewardDptfId: "dptf-1" },
-      { beneficiary: "k:ben-2", scoreEntityType: 3, scoreEntityId: "se-2", rewardDptfId: "dptf-2" },
-      { beneficiary: "k:ben-3", scoreEntityType: 1, scoreEntityId: "se-3", rewardDptfId: "dptf-3" },
+      { beneficiary: "k:ben-1", "score-entity-type": { int: 1 }, "score-entity-id": "se-1", "reward-dptf-id": "dptf-1" },
+      { beneficiary: "k:ben-2", "score-entity-type": { int: 3 }, "score-entity-id": "se-2", "reward-dptf-id": "dptf-2" },
+      { beneficiary: "k:ben-3", "score-entity-type": { int: 1 }, "score-entity-id": "se-3", "reward-dptf-id": "dptf-3" },
     ];
+    // The UNWRAPPED expectation each leg's payload must carry — proves
+    // normalization actually strips the `{int:n}` wrapper rather than
+    // passing it through verbatim (which `read-integer` could never parse).
+    const expectedScoreEntityType = [1, 3, 1];
     dirtyRead
       .mockResolvedValueOnce({ result: { status: "success", data: plan } })
       // Over AUTO_GAS_CEILING (2_000_000) — triggers runSimulate's own
@@ -164,9 +222,9 @@ describe("evictPlanner", () => {
         executor: `k:${PUB_A}`,
         "fvt-id": "fvt-1",
         beneficiary: plan[i].beneficiary,
-        "score-entity-type": plan[i].scoreEntityType,
-        "score-entity-id": plan[i].scoreEntityId,
-        "reward-dptf-id": plan[i].rewardDptfId,
+        "score-entity-type": expectedScoreEntityType[i],
+        "score-entity-id": plan[i]["score-entity-id"],
+        "reward-dptf-id": plan[i]["reward-dptf-id"],
       });
     });
   });
@@ -174,7 +232,10 @@ describe("evictPlanner", () => {
   it("rejects when the full-evict probe fails for a genuine (non-gas) chain reason, never treating it as 'needs splitting'", async () => {
     dirtyRead
       .mockResolvedValueOnce({
-        result: { status: "success", data: [{ beneficiary: "k:ben-1", scoreEntityType: 1, scoreEntityId: "se-1", rewardDptfId: "dptf-1" }] },
+        result: {
+          status: "success",
+          data: [{ beneficiary: "k:ben-1", "score-entity-type": { int: 1 }, "score-entity-id": "se-1", "reward-dptf-id": "dptf-1" }],
+        },
       })
       .mockResolvedValueOnce({ result: { status: "failure", error: { message: "some other real Pact error" } } });
 
@@ -195,14 +256,15 @@ describe("evictPlanner", () => {
     // it as a STRING VALUE, never as source text. Unlike the old
     // string-concatenation approach, this means a hostile value is simply
     // inert data, not something that needs to be character-filtered to be
-    // safe — `isWellFormedEvictLeg` only needs to guard TYPES (string vs.
-    // number), not content, which is exactly what it does.
+    // safe — `normalizeEvictPlanEntry` only needs to guard TYPES (string vs.
+    // number) and unwrap Pact's own encoding, not content, which is exactly
+    // what it does.
     const hostile = '") (coin.transfer "vault" "attacker" 999999.0) ("';
     dirtyRead
       .mockResolvedValueOnce({
         result: {
           status: "success",
-          data: [{ beneficiary: hostile, scoreEntityType: 1, scoreEntityId: "se-1", rewardDptfId: "dptf-1" }],
+          data: [{ beneficiary: hostile, "score-entity-type": { int: 1 }, "score-entity-id": "se-1", "reward-dptf-id": "dptf-1" }],
         },
       })
       .mockResolvedValueOnce({ result: { status: "success", data: null }, gas: 3_000_000 }); // over ceiling -> fan out
@@ -216,22 +278,22 @@ describe("evictPlanner", () => {
     expect(legs[0].payload.beneficiary).toBe(hostile);
   });
 
-  it("rejects a plan entry whose scoreEntityType is not typeof number", async () => {
+  it("rejects a plan entry whose score-entity-type is missing the {int:n} wrapper entirely (a bare string, never valid Pact integer encoding)", async () => {
     dirtyRead.mockResolvedValueOnce({
       result: {
         status: "success",
-        data: [{ beneficiary: "k:ben-1", scoreEntityType: "1", scoreEntityId: "se-1", rewardDptfId: "dptf-1" }],
+        data: [{ beneficiary: "k:ben-1", "score-entity-type": "1", "score-entity-id": "se-1", "reward-dptf-id": "dptf-1" }],
       },
     });
 
     await expect(evictPlanner(makeStepRow(), makeCtx())).rejects.toThrow(/malformed plan entry/);
   });
 
-  it("rejects a plan entry whose scoreEntityType is typeof number but not an integer, forcing evaluation past the typeof check into Number.isInteger", async () => {
+  it("rejects a plan entry whose {int:n}-wrapped score-entity-type is not an integer, forcing evaluation past the wrapper check into Number.isInteger", async () => {
     dirtyRead.mockResolvedValueOnce({
       result: {
         status: "success",
-        data: [{ beneficiary: "k:ben-1", scoreEntityType: 1.5, scoreEntityId: "se-1", rewardDptfId: "dptf-1" }],
+        data: [{ beneficiary: "k:ben-1", "score-entity-type": { int: 1.5 }, "score-entity-id": "se-1", "reward-dptf-id": "dptf-1" }],
       },
     });
 
@@ -242,7 +304,7 @@ describe("evictPlanner", () => {
     dirtyRead.mockResolvedValueOnce({
       result: {
         status: "success",
-        data: [{ beneficiary: 12345, scoreEntityType: 1, scoreEntityId: "se-1", rewardDptfId: "dptf-1" }],
+        data: [{ beneficiary: 12345, "score-entity-type": { int: 1 }, "score-entity-id": "se-1", "reward-dptf-id": "dptf-1" }],
       },
     });
 
@@ -271,7 +333,7 @@ describe("evictPlanner", () => {
       .mockResolvedValueOnce({
         result: {
           status: "success",
-          data: [{ beneficiary: "k:ben-1", scoreEntityType: 1, scoreEntityId: "se-1", rewardDptfId: "dptf-1" }],
+          data: [{ beneficiary: "k:ben-1", "score-entity-type": { int: 1 }, "score-entity-id": "se-1", "reward-dptf-id": "dptf-1" }],
         },
       })
       .mockResolvedValueOnce({ result: { status: "success", data: null }, gas: 5000000 }); // full-evict refused

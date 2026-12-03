@@ -163,8 +163,8 @@ export const stoaUnwrapPlanner: StepPlanner = async (
   const targetData = resolveResult.data;
   // This value IS chain-read-sourced, unlike `patronAccount` above — the
   // same "chain reads are not trusted" posture as `evict.ts`'s own
-  // `isWellFormedEvictLeg` guard — so it is shape-guarded before it reaches
-  // either `payload` or a capability line.
+  // `normalizeEvictPlanEntry` guard — so it is shape-guarded before it
+  // reaches either `payload` or a capability line.
   if (typeof targetData !== "string" || !ACCOUNT_SHAPE.test(targetData)) {
     throw new Error(
       `ouronet.stoa-unwrap: UR_AccountStoa returned a malformed target account: ${JSON.stringify(targetData)}`,

@@ -58,23 +58,73 @@ interface EvictLeg {
 }
 
 /**
- * Validate one chain-read plan entry's shape before it is trusted enough to
- * become part of a signed transaction's `payload` (env-data). This is a
- * live chain-read response, not operator-configured `planner_params_json` —
- * nothing in this codebase (or, per the ported source's own caveat, the
- * `AQP-EVCT` contract) guarantees these fields are well-formed, so a bare
- * type assertion over `unknown` is not enough here.
+ * Unwrap Pact's own integer encoding — `{"int": n}` — to a bare JS number.
+ * Measured live against mainnet (block 798788): `URHC_BuildEvictPlans`'s
+ * `score-entity-type` field is `{"int": 3}`, never a bare `3`. A bare
+ * integer is also accepted defensively (in case a future contract revision
+ * or a different reader ever emits one unwrapped), and a stringified `int`
+ * (Pact's own encoding for integers too large for a JS safe integer) is
+ * accepted too, though `score-entity-type` itself is never expected to need
+ * that range. Returns `null` for anything else — including a non-integer
+ * payload (`{"int": 1.5}`), which is never valid Pact integer encoding.
  */
-function isWellFormedEvictLeg(value: unknown): value is EvictLeg {
-  if (typeof value !== "object" || value === null) return false;
-  const leg = value as Record<string, unknown>;
-  return (
-    typeof leg.beneficiary === "string" &&
-    typeof leg.scoreEntityType === "number" &&
-    Number.isInteger(leg.scoreEntityType) &&
-    typeof leg.scoreEntityId === "string" &&
-    typeof leg.rewardDptfId === "string"
-  );
+function unwrapPactInt(value: unknown): number | null {
+  if (typeof value === "number" && Number.isInteger(value)) return value;
+  if (typeof value === "object" && value !== null && "int" in (value as Record<string, unknown>)) {
+    const inner = (value as Record<string, unknown>).int;
+    if (typeof inner === "number" && Number.isInteger(inner)) return inner;
+    if (typeof inner === "string" && /^-?\d+$/.test(inner)) return Number(inner);
+  }
+  return null;
+}
+
+/**
+ * Normalise ONE chain-read plan entry into {@link EvictLeg}'s camelCase
+ * shape, unwrapping Pact's own JSON encoding along the way — kebab-case
+ * keys (`score-entity-type`, not `scoreEntityType`) and `{"int": n}` for
+ * integers, confirmed live against mainnet (block 798788):
+ *
+ *   {"pool-id":"...","claimable":{"decimal":"1.114..."},
+ *    "score-entity-type":{"int":3},"reward-dptf-id":"...",
+ *    "beneficiary":"...","score-entity-id":"..."}
+ *
+ * The original validator here (`isWellFormedEvictLeg`) demanded camelCase
+ * keys and a bare JS number — the WRONG shape entirely, matching neither
+ * Pact's canonical JSON encoding nor this contract's real response. Every
+ * non-empty plan the contract ever returned was rejected; only an EMPTY
+ * array ever passed (`data.every(...)` is vacuously `true` on `[]`), which
+ * is exactly why 5 of 13 steps in a real dry run looked healthy ("ok 0
+ * legs") while this planner had never once accepted a real leg. This is a
+ * LIVE CHAIN-READ response, not operator-configured `planner_params_json`
+ * — nothing in this codebase (or, per the ported source's own caveat, the
+ * `AQP-EVCT` contract) guarantees these fields are well-formed, so a bare
+ * type assertion over `unknown` is not enough here either.
+ *
+ * `pool-id`/`claimable` are read-but-ignored (neither is an arg to
+ * `CC_FullEvictRewards`/`CC_EvictSingleReward`) — `claimable` specifically
+ * must NEVER be parsed as a JS number even by a future caller that does
+ * need it; it carries up to 24 decimal digits, well past `Number`'s safe
+ * precision, so it would need to stay a string throughout.
+ *
+ * Returns `null` (never throws) for a malformed entry — the caller decides
+ * how to report that across the whole plan at once.
+ */
+function normalizeEvictPlanEntry(value: unknown): EvictLeg | null {
+  if (typeof value !== "object" || value === null) return null;
+  const raw = value as Record<string, unknown>;
+  const beneficiary = raw.beneficiary;
+  const scoreEntityType = unwrapPactInt(raw["score-entity-type"]);
+  const scoreEntityId = raw["score-entity-id"];
+  const rewardDptfId = raw["reward-dptf-id"];
+  if (
+    typeof beneficiary !== "string" ||
+    scoreEntityType === null ||
+    typeof scoreEntityId !== "string" ||
+    typeof rewardDptfId !== "string"
+  ) {
+    return null;
+  }
+  return { beneficiary, scoreEntityType, scoreEntityId, rewardDptfId };
 }
 
 /**
@@ -167,12 +217,13 @@ export const evictPlanner: StepPlanner = async (
   if (!Array.isArray(data)) {
     throw new Error("ouronet.aqp-evict: URHC_BuildEvictPlans returned a non-array result");
   }
-  if (!data.every(isWellFormedEvictLeg)) {
+  const normalized = data.map(normalizeEvictPlanEntry);
+  if (normalized.some((leg) => leg === null)) {
     throw new Error(
-      "ouronet.aqp-evict: URHC_BuildEvictPlans returned a malformed plan entry (expected string beneficiary/scoreEntityId/rewardDptfId and an integer scoreEntityType)",
+      "ouronet.aqp-evict: URHC_BuildEvictPlans returned a malformed plan entry (expected string beneficiary/score-entity-id/reward-dptf-id and a Pact-encoded {int:n} score-entity-type)",
     );
   }
-  const legs = data;
+  const legs = normalized as EvictLeg[];
 
   if (legs.length === 0) {
     return [];

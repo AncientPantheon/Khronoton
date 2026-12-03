@@ -448,7 +448,7 @@ describe("executeNow", () => {
       .mockResolvedValueOnce({
         result: {
           status: "success",
-          data: [{ beneficiary: "k:ben-x", scoreEntityType: 1, scoreEntityId: "se-1", rewardDptfId: "dptf-1" }],
+          data: [{ beneficiary: "k:ben-x", "score-entity-type": { int: 1 }, "score-entity-id": "se-1", "reward-dptf-id": "dptf-1" }],
         },
       })
       .mockResolvedValueOnce({ result: { status: "success", data: null }, gas: 50_000 });
