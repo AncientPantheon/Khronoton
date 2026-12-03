@@ -613,7 +613,7 @@ describe("driveRunOnce — end-to-end with the real registered ouronet.aqp-evict
         stepIndex: 0,
         mode: "planner",
         plannerName: "ouronet.aqp-evict",
-        plannerParams: { fvtId, patronAccount },
+        plannerParams: { fvtId, patronAccount, executor: "Ѻ.executor-e2e" },
         config: { chainId: "0", gasPrice: 0, gasLimit: 1000, autoGasLimit: false, ttl: 600 },
         payload: {},
         gasPayer: { type: "gas-station", gasStationSignerKey: PUB_A },
@@ -656,7 +656,7 @@ describe("driveRunOnce — end-to-end with the real registered ouronet.aqp-evict
     expect(definition.pactCode).not.toContain("fvt-e2e");
     expect(definition.payload).toEqual({
       patron: "k:patron-e2e",
-      executor: `k:${PUB_A}`,
+      executor: "Ѻ.executor-e2e",
       "fvt-id": "fvt-e2e",
     });
   });
@@ -696,7 +696,7 @@ describe("driveRunOnce — end-to-end with the real registered ouronet.aqp-evict
       expect(definition.pactCode).not.toContain(plan[i].beneficiary);
       expect(definition.payload).toEqual({
         patron: "k:patron-e2e-3",
-        executor: `k:${PUB_A}`,
+        executor: "Ѻ.executor-e2e",
         "fvt-id": "fvt-e2e-3",
         beneficiary: plan[i].beneficiary,
         "score-entity-type": expectedScoreEntityType[i],
@@ -762,7 +762,7 @@ describe("driveRunOnce — a 2-step run chains TWO DIFFERENT real registered pla
         stepIndex: 0,
         mode: "planner",
         plannerName: "ouronet.aqp-evict",
-        plannerParams: { fvtId: "fvt-chain", patronAccount: "k:patron-chain" },
+        plannerParams: { fvtId: "fvt-chain", patronAccount: "k:patron-chain", executor: "Ѻ.executor-chain-evict" },
         config: { chainId: "0", gasPrice: 0, gasLimit: 1000, autoGasLimit: false, ttl: 600 },
         payload: {},
         gasPayer: { type: "gas-station", gasStationSignerKey: PUB_A },

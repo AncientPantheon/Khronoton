@@ -176,6 +176,14 @@ export const BUILTIN_DESCRIPTORS: Record<string, BuiltinDescriptor> = {
     params: [
       { name: "fvtId", label: "FVT ID", type: "string", required: true },
       { name: "patronAccount", label: "Patron Account", type: "string", required: true },
+      {
+        name: "executor",
+        label: "Executor",
+        type: "glyph-account",
+        required: true,
+        help:
+          "A glyph Ouronet account (e.g. \"Ѻ.…\"/\"Σ.…\"), never a native \"k:\" account — AQP-FVT::UEV_ExecutorIzFvtOwner enforces exact string equality against the FVT's glyph owner-konto, which a \"k:\" account can never equal, so the evict would always revert.",
+      },
     ],
     preview() {
       return {

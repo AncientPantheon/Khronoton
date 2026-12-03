@@ -4,6 +4,60 @@ All notable changes to `@ancientpantheon/khronoton-core`.
 
 The engine's pre-extraction history lives in the AncientHoldings hub, whose inline scheduler ("Cronoton") this package extracts and generalises.
 
+## 0.28.0 — 2026-12-03
+
+**MINOR — breaking addition to `ouronet.aqp-evict`'s params contract: `executor` is now a required field, no longer derived from the step's signer.**
+
+**Symptom, measured on a live dry run of `VaultRewardsEvictor.json` immediately
+after 0.27.2 shipped:** the SAME failures, byte-for-byte, on every vault with
+anything outstanding —
+
+    Executor k:0ddd... is not the owner of FVT <id> (owner is Ѻ.éXødV...)
+
+**Root cause:** `evictPlanner` derived `executor` as `` `k:${signers[0].publicKey}` ``
+and passed it to `CC_FullEvictRewards`/`CC_EvictSingleReward`. Both entrypoints
+reach `AQP-FVT::UEV_ExecutorIzFvtOwner`, which enforces EXACT STRING EQUALITY
+against the FVT's own glyph owner-konto (`RPS::UR_FVT|OwnerKonto fvt-id`) —
+confirmed live that every FVT's owner-konto is a glyph account, never a `k:`
+account, so a synthesized `k:<pubkey>` string can structurally never match. This
+fails on every FVT, on every chain, the instant that vault has anything
+outstanding — vaults reporting "ok 0 legs" were never evidence the planner
+worked, only that the broken check was never reached. The exact same bug class
+`ouronet.aqp-inject` was fixed for in 0.16.0 (`InjectPlannerParams.executor`, a
+required, explicit, glyph-validated param); `aqp-evict` never got the equivalent
+fix because it never exposed an `executor` param at all.
+
+**Fixed, mirroring `inject.ts`'s own 0.16.0 fix exactly:** `EvictPlannerParams`
+gains a required `executor: string` field; param validation requires it
+alongside `fvtId`/`patronAccount`; a shape guard rejects empty or `k:`-prefixed
+values before ever touching the chain (same guard logic as `injectPlanner`'s own,
+with an evict-specific error message citing `UEV_ExecutorIzFvtOwner`/owner-konto,
+not inject's DPTF-balance rationale). The signer-derivation line is deleted;
+`signers` is still required (needed to build/sign a leg, and to prove
+ownership/guard of the executor glyph account at sign time) but is no longer the
+SOURCE of the executor string. `BUILTIN_DESCRIPTORS["ouronet.aqp-evict"]` gains
+the matching `executor` param descriptor, so the chained builder UI
+renders/validates it automatically — no UI code change needed.
+
+**This is a breaking addition to the planner's params contract** — any existing
+`ouronet.aqp-evict` step config must add this field, same as 0.16.0's own
+`aqp-inject` breaking addition. The cronoton author supplies the FVT's real
+owner-konto value directly — obtainable live via
+`(RPS.UR_FVT|OwnerKonto "<fvt-id>")`, a dirty read.
+
+Every existing test fixture across 4 files updated from the signer-derived `k:`
+value to an explicit glyph `executor`; 3 new tests mirror `inject.test.ts`'s own
+equivalent cases (missing/empty/`k:`-prefixed `executor`, all confirmed to fail
+before ever calling the chain). Reviewed via nectar (single focused correctness
+pass): no functional findings — one cosmetic wording-parity nit against
+`inject.ts`'s own error message, closed. **1662 specs pass.**
+
+**Separately flagged, not fixed here, per the report:** `OuroLpFarm`'s plan READ
+alone measures ~5,016,505 gas for 22 legs — over StoaChain's ~2,000,000 ceiling
+before any payout is attempted (refines 0.27.2's own note, which described a
+single leg at that cost; it is actually the whole plan read). `URHC_BuildEvictSlicePlan`/
+`CCp_EvictMultiRewards` exist for this; not prescribed, left for a future pass.
+
 ## 0.27.2 — 2026-12-03
 
 **PATCH — `ouronet.aqp-evict`'s plan read validated the WRONG shape, rejecting every real non-empty plan `URHC_BuildEvictPlans` ever returned.**

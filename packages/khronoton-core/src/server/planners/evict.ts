@@ -9,7 +9,16 @@
  * (`CC_FullEvictRewards`) first and only fans out to one leg per plan entry
  * (`CC_EvictSingleReward`) when that one transaction genuinely cannot fit the
  * block's gas ceiling (never on any OTHER simulate failure, which propagates
- * as a real error instead — see step 9 below).
+ * as a real error instead — see step 8 below).
+ *
+ * `executor` (docs/work/aqp-evict-executor-fix/design.md): a REQUIRED
+ * `planner_params_json` field, a glyph Ouronet account, NEVER derived from
+ * the step's signer — `AQP-FVT::UEV_ExecutorIzFvtOwner` (reached inside
+ * both write entrypoints) enforces EXACT STRING EQUALITY against the FVT's
+ * own glyph owner-konto, which a synthesized `k:<pubkey>` string can never
+ * equal. Same bug class `injectPlanner`'s own `executor` param was fixed
+ * for in 0.16.0; see `EvictPlannerParams.executor`'s own doc for the
+ * on-chain evidence.
  *
  * Talos routing + read-vs-write split (docs/work/aqp-planners-talos-routing/
  * design.md): a direct `AQP-EVCT.*` exec fails BOTH of Ouronet's client-call
@@ -41,6 +50,21 @@ function parseJson<T>(json: string | null, fallback: T): T {
 interface EvictPlannerParams {
   fvtId: string;
   patronAccount: string;
+  /**
+   * A glyph Ouronet account (`Ѻ.…`/`Σ.…`), NEVER a native `k:` account — this
+   * is the `evictor` argument `CC_FullEvictRewards`/`CC_EvictSingleReward`
+   * pass to `AQP-FVT::UEV_ExecutorIzFvtOwner`, which enforces EXACT STRING
+   * EQUALITY against the FVT's own glyph owner-konto (`RPS::UR_FVT|OwnerKonto
+   * fvt-id`) — confirmed live: every FVT's owner-konto is a glyph account,
+   * never a `k:` account, so a synthesized `k:<pubkey>` string can
+   * structurally never equal it. Mirrors `InjectPlannerParams.executor`'s
+   * own 0.16.0 fix exactly (same bug class: a `k:` account where the
+   * contract expects the FVT's glyph owner). Previously derived
+   * (incorrectly) from the step's own first signer's public key — the
+   * signer still proves ownership/guard of this glyph account at sign time,
+   * but is never the SOURCE of the account string itself.
+   */
+  executor: string;
 }
 
 /**
@@ -130,40 +154,56 @@ function normalizeEvictPlanEntry(value: unknown): EvictLeg | null {
 /**
  * Drives one `mode:'planner'` step registered under `ouronet.aqp-evict`:
  *
- * 1. Parse `fvtId`/`patronAccount` from `step.planner_params_json`.
- * 2. Derive `executor = k:<the step's own first signer's publicKey>`.
- * 3-4. Read the plan (`URHC_BuildEvictPlans`) via a simulate; a failed READ
+ * 1. Parse `fvtId`/`patronAccount`/`executor` from `step.planner_params_json`.
+ *    `executor` is a required glyph Ouronet account, rejected if empty or
+ *    `k:`-prefixed (see `EvictPlannerParams.executor`'s own doc for why).
+ * 2-3. Read the plan (`URHC_BuildEvictPlans`) via a simulate; a failed READ
  *      is never "needs splitting" — there is no plan to split.
- * 5-6. Zero plan entries → `[]` (handleReplanStep treats this as a cleared
+ * 4-5. Zero plan entries → `[]` (handleReplanStep treats this as a cleared
  *      barrier — see design.md §C).
- * 7-8. Probe `CC_FullEvictRewards` as one candidate leg; a successful
+ * 6-7. Probe `CC_FullEvictRewards` as one candidate leg; a successful
  *      simulate → exactly that one leg.
- * 9. A failed probe is "needs splitting" ONLY when `runSimulate`'s own
+ * 8. A failed probe is "needs splitting" ONLY when `runSimulate`'s own
  *    `gasUsed > ceiling` refuse-unmineable branch produced it (signaled by a
  *    numeric `gasUsed` on the `ok:false` result) — any OTHER failure
  *    rethrows as a genuine error, never silently treated as "needs
  *    splitting".
- * 10. Fan out: one `CC_EvictSingleReward` leg per plan entry.
+ * 9. Fan out: one `CC_EvictSingleReward` leg per plan entry.
  */
 export const evictPlanner: StepPlanner = async (
   step: CodexCronotonStepRow,
   ctx: PlannerCtx,
 ): Promise<PlannedLeg[]> => {
   const params = parseJson<Partial<EvictPlannerParams>>(step.planner_params_json, {});
-  if (typeof params.fvtId !== "string" || typeof params.patronAccount !== "string") {
+  if (
+    typeof params.fvtId !== "string" ||
+    typeof params.patronAccount !== "string" ||
+    typeof params.executor !== "string"
+  ) {
     throw new Error(
-      "ouronet.aqp-evict: step.planner_params_json must have fvtId and patronAccount strings",
+      "ouronet.aqp-evict: step.planner_params_json must have fvtId, patronAccount, and executor strings",
     );
   }
-  const { fvtId, patronAccount } = params;
+  const { fvtId, patronAccount, executor } = params;
+
+  // `executor` must be a glyph Ouronet account, never a native `k:` account
+  // — see `EvictPlannerParams.executor`'s own doc for the on-chain evidence
+  // (`AQP-FVT::UEV_ExecutorIzFvtOwner` enforces exact string equality
+  // against the FVT's glyph owner-konto). Shape-only (non-empty, not
+  // `k:`-prefixed), same posture as `injectPlanner`'s own identical guard —
+  // this planner trusts the contract for anything beyond that.
+  if (executor.length === 0 || executor.startsWith("k:")) {
+    throw new Error(
+      `ouronet.aqp-evict: executor must be a glyph Ouronet account (e.g. "Ѻ.…"/"Σ.…"), never empty or a native "k:" account (AQP-FVT::UEV_ExecutorIzFvtOwner enforces exact string equality against the FVT's glyph owner-konto, which a "k:" account can never equal) — got ${JSON.stringify(executor)}`,
+    );
+  }
 
   const signers = parseJson<CodexSigner[]>(step.signers_json, []);
   if (signers.length === 0) {
     throw new Error(
-      "ouronet.aqp-evict: step.signers_json must have at least one signer (used as the executor)",
+      "ouronet.aqp-evict: step.signers_json must have at least one signer (needed to build/sign a leg, and to prove ownership/guard of the executor glyph account at sign time — but no longer the source of the executor account string itself)",
     );
   }
-  const executor = `k:${signers[0].publicKey}`;
 
   const config = parseJson<CodexTxConfig>(step.config_json, {} as CodexTxConfig);
   const gasPayer = parseJson<CodexGasPayer>(step.gas_payer_json, { type: "gas-station" });

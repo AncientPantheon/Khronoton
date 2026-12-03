@@ -135,7 +135,7 @@ describe("simulateStep", () => {
         stepIndex: 0,
         mode: "planner",
         plannerName: "ouronet.aqp-evict",
-        plannerParams: { fvtId: "fvt-standalone", patronAccount: "k:patron-standalone" },
+        plannerParams: { fvtId: "fvt-standalone", patronAccount: "k:patron-standalone", executor: "Ѻ.executor-standalone" },
         config: CONFIG,
         payload: {},
         gasPayer: { type: "gas-station", gasStationSignerKey: PUB_A },
@@ -164,7 +164,7 @@ describe("simulateStep", () => {
     expect(body.legs[0].pactCode).not.toContain("fvt-standalone");
     expect(body.legs[0].payload).toEqual({
       patron: "k:patron-standalone",
-      executor: `k:${PUB_A}`,
+      executor: "Ѻ.executor-standalone",
       "fvt-id": "fvt-standalone",
     });
   });

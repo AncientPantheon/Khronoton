@@ -92,7 +92,7 @@ function makeStepRow(over: Partial<CodexCronotonStepRow> = {}): CodexCronotonSte
     gas_payer_json: JSON.stringify({ type: "gas-station", gasStationSignerKey: PUB_A }),
     signers_json: JSON.stringify([{ publicKey: PUB_A, capabilityMode: "pure", capabilities: "" }]),
     planner_name: "ouronet.aqp-evict",
-    planner_params_json: JSON.stringify({ fvtId: "fvt-1", patronAccount: "k:patron" }),
+    planner_params_json: JSON.stringify({ fvtId: "fvt-1", patronAccount: "k:patron", executor: "Ѻ.executor-1" }),
     yield_as: null,
     idempotent: 0,
     created_at: "t0",
@@ -153,7 +153,7 @@ describe("evictPlanner", () => {
       );
       expect(legs[0].payload).toEqual({
         patron: "k:patron",
-        executor: `k:${PUB_A}`,
+        executor: "Ѻ.executor-1",
         "fvt-id": "fvt-1",
       });
     },
@@ -184,7 +184,7 @@ describe("evictPlanner", () => {
     );
     expect(legs[0].payload).toEqual({
       patron: "k:patron",
-      executor: `k:${PUB_A}`,
+      executor: "Ѻ.executor-1",
       "fvt-id": "fvt-1",
     });
   });
@@ -219,7 +219,7 @@ describe("evictPlanner", () => {
       expect(leg.pactCode).toBe(expectedPactCode);
       expect(leg.payload).toEqual({
         patron: "k:patron",
-        executor: `k:${PUB_A}`,
+        executor: "Ѻ.executor-1",
         "fvt-id": "fvt-1",
         beneficiary: plan[i].beneficiary,
         "score-entity-type": expectedScoreEntityType[i],
@@ -243,11 +243,43 @@ describe("evictPlanner", () => {
   });
 
   it("rejects with a configuration-error message when planner_params_json is missing fvtId, never calling the chain", async () => {
-    const step = makeStepRow({ planner_params_json: JSON.stringify({ patronAccount: "k:patron" }) });
+    const step = makeStepRow({
+      planner_params_json: JSON.stringify({ patronAccount: "k:patron", executor: "Ѻ.executor-1" }),
+    });
 
     await expect(evictPlanner(step, makeCtx())).rejects.toThrow(/fvtId/);
     expect(dirtyRead).not.toHaveBeenCalled();
   });
+
+  it("rejects with a configuration-error message naming executor when planner_params_json is missing executor, never calling the chain", async () => {
+    const step = makeStepRow({
+      planner_params_json: JSON.stringify({ fvtId: "fvt-1", patronAccount: "k:patron" }),
+    });
+
+    await expect(evictPlanner(step, makeCtx())).rejects.toThrow(/executor/);
+    expect(dirtyRead).not.toHaveBeenCalled();
+  });
+
+  it("rejects an empty-string executor before ever calling the chain", async () => {
+    const step = makeStepRow({
+      planner_params_json: JSON.stringify({ fvtId: "fvt-1", patronAccount: "k:patron", executor: "" }),
+    });
+
+    await expect(evictPlanner(step, makeCtx())).rejects.toThrow(/executor/);
+    expect(dirtyRead).not.toHaveBeenCalled();
+  });
+
+  it(
+    "rejects a k:-prefixed executor before ever calling the chain — the exact bug class this fix closes (AQP-FVT::UEV_ExecutorIzFvtOwner enforces exact string equality against the FVT's glyph owner-konto, which a synthesized k: account can never equal)",
+    async () => {
+      const step = makeStepRow({
+        planner_params_json: JSON.stringify({ fvtId: "fvt-1", patronAccount: "k:patron", executor: `k:${PUB_A}` }),
+      });
+
+      await expect(evictPlanner(step, makeCtx())).rejects.toThrow(/executor/);
+      expect(dirtyRead).not.toHaveBeenCalled();
+    },
+  );
 
   it("a beneficiary containing Pact-breaking characters (a live chain read, not trusted config) flows safely into payload as literal data, never into pactCode", async () => {
     // Proves the actual safety property: `beneficiary` reaches `pactCode`

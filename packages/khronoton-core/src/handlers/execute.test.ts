@@ -434,7 +434,7 @@ describe("executeNow", () => {
         stepIndex: 0,
         mode: "planner",
         plannerName: "ouronet.aqp-evict",
-        plannerParams: { fvtId: "fvt-executenow-planner", patronAccount: "k:patron-executenow-planner" },
+        plannerParams: { fvtId: "fvt-executenow-planner", patronAccount: "k:patron-executenow-planner", executor: "Ѻ.executor-executenow" },
         config: CONFIG,
         payload: {},
         gasPayer: { type: "gas-station", gasStationSignerKey: PUB_A },
