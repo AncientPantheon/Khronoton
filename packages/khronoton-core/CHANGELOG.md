@@ -4,6 +4,47 @@ All notable changes to `@ancientpantheon/khronoton-core`.
 
 The engine's pre-extraction history lives in the AncientHoldings hub, whose inline scheduler ("Cronoton") this package extracts and generalises.
 
+## 0.28.2 — 2026-12-04
+
+**PATCH — 0.28.1 was dead on arrival in production: its gas-exceeded regex required a space that the real on-chain message never has, so it never matched and the fan-out fix never engaged.**
+
+**Proven live:** a fresh `VaultRewardsEvictor.json` dry run post-0.28.1 was
+byte-for-byte identical to 0.28.0 — steps 1/2/13 still failed with the bare
+"Gas limit exceeded" error, still no fan-out, 10/13 green.
+
+**Root cause:** `parseGasExceededAmount`'s regex was
+`/Gas limit "\d+" exceeded:\s*(\d+)/` — a LITERAL SPACE between the closing
+quote and "exceeded". The real StoaChain/Pact message has NO such space,
+verified against actual chain responses in the hub's `codex_cronoton_fires`
+table: `Gas limit "1955"exceeded: 2035`, not `Gas limit "1955" exceeded: 2035`.
+0.28.1's own regression test used the wrong (with-space) fixture for this exact
+reason — the test suite stayed green while the real fix never engaged, the
+second time in this fix's short life a synthetic test fixture quietly encoded
+the wrong shape as "expected" rather than the real thing production actually
+returns (the first being 0.27.2's kebab-case/`{int:n}` plan-entry shape).
+
+**Fixed:** the literal space replaced with `\s*` (zero-or-more), so the regex
+matches both the real no-space shape and a hypothetical with-space variant
+defensively — `/Gas limit "\d+"\s*exceeded:\s*(\d+)/`. Verified by direct
+execution (not just reading the diff) against the real message, a with-space
+variant, tab/multi-space variants, and every other "exceeded"-containing string
+anywhere in the package — no false positives, no false negatives.
+
+Both the `executor.test.ts` regression test and `evict.test.ts`'s true
+end-to-end regression test are re-pinned to the REAL no-space message; a new,
+separate, explicitly-labeled-as-defensive test proves the with-space variant
+also still parses, so a future Pact formatting change can't silently re-break
+this again in either direction. Confirmed red against the pre-fix regex first,
+then green.
+
+Reviewed via nectar (treated with extra scrutiny given a test passing while
+production stayed broken is exactly the failure mode being guarded against):
+the reviewer independently re-executed the regex rather than trusting the diff,
+confirmed both new/modified tests are genuinely non-vacuous, confirmed no other
+file in the package pattern-matches the old wrong shape, and independently
+re-ran the full suite rather than trusting the prior "1665 passed" claim. No
+functional findings. **1665 specs pass.**
+
 ## 0.28.1 — 2026-12-03
 
 **PATCH — the shared "needs splitting" fan-out signal (`evictPlanner`/`unstallPlanner`/`injectPlanner`) was unreachable for any AUTO-gas transaction whose real cost exceeds the block ceiling, so an over-ceiling combined evict threw instead of fanning out.**

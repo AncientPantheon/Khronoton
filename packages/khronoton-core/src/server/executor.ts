@@ -300,9 +300,16 @@ function dirtyReadError(result: { error?: { message?: string } }): string {
 
 /**
  * Parse the metered gas figure out of Pact's own gas-exhaustion message —
- * e.g. `Gas limit "2000000" exceeded: 2020914` (measured live, see
- * docs/work/aqp-evict-fanout-over-ceiling/design.md) — returned when a
- * transaction's REAL cost exceeds its own declared `gasLimit` mid-execution.
+ * e.g. `Gas limit "2000000"exceeded: 2020914` (NO space before "exceeded" —
+ * that is the REAL on-chain shape, verified against actual
+ * `codex_cronoton_fires` rows; an earlier version of this regex required a
+ * space there, which never occurs in production, so it never matched and
+ * this whole fix stayed dead on arrival — see
+ * docs/work/aqp-evict-gas-message-no-space/design.md). The pattern below
+ * tolerates EITHER spacing (`\s*`, zero or more) so a future Pact
+ * formatting change in either direction can't silently re-break this again
+ * — returned when a transaction's REAL cost exceeds its own declared
+ * `gasLimit` mid-execution.
  *
  * Why this matters: for an AUTO-gas transaction, `buildTransaction` declares
  * `gasLimit` AT the resolved block ceiling (see `runSimulate`'s own `ceiling`
@@ -327,7 +334,7 @@ function dirtyReadError(result: { error?: { message?: string } }): string {
  */
 function parseGasExceededAmount(message: string | undefined): number | undefined {
   if (!message) return undefined;
-  const match = /Gas limit "\d+" exceeded:\s*(\d+)/.exec(message);
+  const match = /Gas limit "\d+"\s*exceeded:\s*(\d+)/.exec(message);
   if (!match) return undefined;
   const n = Number(match[1]);
   return Number.isFinite(n) ? n : undefined;
@@ -880,7 +887,7 @@ export type DirtyReadPlanResult = { ok: true; data: unknown } | { ok: false; err
  * block ceiling, resolved via {@link resolveCeiling} exactly the way
  * `simulate`/`fire`/`submit` resolve theirs — but Pact's local EXECUTION
  * still enforces whatever limit the command carries, measured failure:
- * `"Gas limit \"2500\" exceeded: 40001"` on one of Ouronet's own `URH_`-
+ * `"Gas limit \"2500\"exceeded: 40001"` on one of Ouronet's own `URH_`-
  * prefixed HEAVY-READ entrypoints (a real, routine 80,000-270,000+ gas scan,
  * nowhere near 2500). The optional `ceilingOverride` lets a caller pass
  * `ctx.config?.autoGasCeiling` through, same as every other caller of

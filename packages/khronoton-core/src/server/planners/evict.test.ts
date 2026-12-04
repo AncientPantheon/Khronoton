@@ -387,11 +387,14 @@ describe("evictPlanner", () => {
       // AUTO-gas: the full-evict probe goes through preflightRead (never
       // dirtyRead), and a combined evict over the ceiling exhausts its OWN
       // ceiling-capped gasLimit INSIDE preflightRead itself — `result.status
-      // === "failure"`, never a successfully-metered `gas` figure. This is
-      // the exact shape measured live against OuroLpFarm/SubsidiaryTreasury/
-      // CustodiansVault.
+      // === "failure"`, never a successfully-metered `gas` figure. NO SPACE
+      // before "exceeded" — this is the exact shape measured live against
+      // OuroLpFarm/SubsidiaryTreasury/CustodiansVault, verified against
+      // actual `codex_cronoton_fires` rows (the WITH-space fixture this
+      // test used originally never occurs in production, which is why
+      // 0.28.1 stayed broken live despite its own test passing).
       preflightRead.mockResolvedValueOnce({
-        result: { status: "failure", error: { message: 'Gas limit "2000000" exceeded: 2015710' } },
+        result: { status: "failure", error: { message: 'Gas limit "2000000"exceeded: 2015710' } },
       });
 
       const { legs } = normalizePlannerResult(

@@ -355,8 +355,32 @@ describe("executeCodexTransaction — simulate mode", () => {
       // below), so a transaction whose REAL cost exceeds the ceiling
       // exhausts its own declared gasLimit INSIDE preflightRead itself and
       // comes back as `result.status === "failure"`, never as a
-      // successfully-metered `gas` figure above the ceiling — measured
-      // live: `Gas limit "2000000" exceeded: 2020914`.
+      // successfully-metered `gas` figure above the ceiling. NO SPACE
+      // before "exceeded" — this is Pact's REAL on-chain message, verified
+      // against actual `codex_cronoton_fires` rows (the 0.28.1 fix's own
+      // regex required a space that genuinely never occurs in production,
+      // so it never matched and the planners kept throwing instead of
+      // fanning out — this exact fixture is what proves that bug and its
+      // fix; see docs/work/aqp-evict-gas-message-no-space/design.md).
+      preflightRead.mockResolvedValue({
+        result: { status: "failure", error: { message: 'Gas limit "2000000"exceeded: 2020914' } },
+      });
+      const res = await executeCodexTransaction(
+        baseDef({
+          config: { chainId: "0", gasPrice: 0, gasLimit: 1000, autoGasLimit: true, ttl: 600 },
+        }),
+        "simulate",
+        ctx,
+      );
+      expect(res.ok).toBe(false);
+      expect(res.mode === "simulate" && res.gasUsed).toBe(2020914);
+      expect(res.error).toMatch(/Gas limit "2000000"exceeded: 2020914/);
+    },
+  );
+
+  it(
+    "also tolerates a SPACE before \"exceeded\" — not the real on-chain shape (see the no-space test above), but kept as an explicit second fixture so a future Pact formatting change can't silently re-break parsing in either spacing direction",
+    async () => {
       preflightRead.mockResolvedValue({
         result: { status: "failure", error: { message: 'Gas limit "2000000" exceeded: 2020914' } },
       });
@@ -369,7 +393,6 @@ describe("executeCodexTransaction — simulate mode", () => {
       );
       expect(res.ok).toBe(false);
       expect(res.mode === "simulate" && res.gasUsed).toBe(2020914);
-      expect(res.error).toMatch(/Gas limit "2000000" exceeded: 2020914/);
     },
   );
 
@@ -1331,7 +1354,7 @@ describe(
 
     it(
       "sets a gasLimit well above the @kadena/client SDK's own bare default (2500) — regression " +
-        "for the real 'Gas limit \"2500\" exceeded' failure: a dirtyRead buys no gas, so the limit " +
+        "for the real 'Gas limit \"2500\"exceeded' failure: a dirtyRead buys no gas, so the limit " +
         "is free, but omitting it entirely left the SDK's own low default in place, which a " +
         "genuinely heavy plan read (Ouronet's own URH_/URHC_-prefixed heavy-read entrypoints) " +
         "blows straight through",
