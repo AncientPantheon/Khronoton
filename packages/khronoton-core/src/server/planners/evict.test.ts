@@ -23,6 +23,7 @@ import type { CodexCronotonStepRow } from "../store/steps.js";
 import type { PlannerCtx } from "./registry.js";
 import { normalizePlannerResult } from "./registry.js";
 import { evictPlanner } from "./evict.js";
+import { estimateFanoutTtlSeconds } from "../pure/fanout-ttl.js";
 
 const PUB_A = "aa".repeat(32);
 
@@ -419,4 +420,70 @@ describe("evictPlanner", () => {
       });
     },
   );
+
+  it(
+    "sizes each fanned-out leg's ttl to the WHOLE BATCH's estimated mining duration, not the step's fixed base ttl — regression for the mempool tail-expiry trap: every leg of a parallel step is submitted within the SAME driveRunOnce pass (near-simultaneous creationTime stamps), so a large fan-out whose total mining time exceeds a fixed 600s ttl would silently drop its tail",
+    async () => {
+      const BIG_N = 2000; // large enough that estimateFanoutTtlSeconds inflates well past the 600s base
+      const plan = Array.from({ length: BIG_N }, (_, i) => ({
+        beneficiary: `k:ben-${i}`,
+        "score-entity-type": { int: 1 },
+        "score-entity-id": `se-${i}`,
+        "reward-dptf-id": `dptf-${i}`,
+      }));
+      const expectedTtl = estimateFanoutTtlSeconds({ legCount: BIG_N, baseTtlSeconds: 600 });
+      expect(expectedTtl).toBeGreaterThan(600); // sanity: this scenario really does exceed the base
+
+      dirtyRead.mockResolvedValueOnce({ result: { status: "success", data: plan } });
+      // Over the ceiling -> fan out (the combined evict of 2000 legs is
+      // certainly over any sane gas ceiling).
+      preflightRead.mockResolvedValueOnce({ result: { status: "success", data: null }, gas: 5_000_000 });
+
+      const { legs } = normalizePlannerResult(
+        await evictPlanner(
+          makeStepRow({
+            config_json: JSON.stringify({ chainId: "0", gasPrice: 0, gasLimit: 1000, autoGasLimit: true, ttl: 600 }),
+          }),
+          makeCtx(),
+        ),
+      );
+
+      expect(legs).toHaveLength(BIG_N);
+      legs.forEach((leg) => {
+        expect(leg.config.ttl).toBe(expectedTtl);
+      });
+    },
+  );
+
+  it("leaves a small fan-out's legs at the step's own configured ttl, byte-identical to before this fix — the base ttl already covers the whole batch's mining time", async () => {
+    const plan = [
+      { beneficiary: "k:ben-1", "score-entity-type": { int: 1 }, "score-entity-id": "se-1", "reward-dptf-id": "dptf-1" },
+      { beneficiary: "k:ben-2", "score-entity-type": { int: 1 }, "score-entity-id": "se-2", "reward-dptf-id": "dptf-2" },
+    ];
+    dirtyRead.mockResolvedValueOnce({ result: { status: "success", data: plan } });
+    dirtyRead.mockResolvedValueOnce({ result: { status: "success", data: null }, gas: 3_000_000 });
+
+    const { legs } = normalizePlannerResult(await evictPlanner(makeStepRow(), makeCtx()));
+
+    expect(legs).toHaveLength(2);
+    legs.forEach((leg) => {
+      expect(leg.config.ttl).toBe(600);
+    });
+  });
+
+  it("the single combined CC_FullEvictRewards leg keeps the step's own configured ttl unchanged — it is always exactly one transaction, never a multi-leg mining-duration concern", async () => {
+    dirtyRead
+      .mockResolvedValueOnce({
+        result: {
+          status: "success",
+          data: [{ beneficiary: "k:ben-1", "score-entity-type": { int: 1 }, "score-entity-id": "se-1", "reward-dptf-id": "dptf-1" }],
+        },
+      })
+      .mockResolvedValueOnce({ result: { status: "success", data: null }, gas: 50000 });
+
+    const { legs } = normalizePlannerResult(await evictPlanner(makeStepRow(), makeCtx()));
+
+    expect(legs).toHaveLength(1);
+    expect(legs[0].config.ttl).toBe(600);
+  });
 });

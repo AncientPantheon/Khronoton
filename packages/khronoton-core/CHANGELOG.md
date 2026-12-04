@@ -4,6 +4,76 @@ All notable changes to `@ancientpantheon/khronoton-core`.
 
 The engine's pre-extraction history lives in the AncientHoldings hub, whose inline scheduler ("Cronoton") this package extracts and generalises.
 
+## 0.29.0 — 2026-12-04
+
+**MINOR — `ouronet.aqp-evict` scale-awareness: a decoupled, generous plan-read ceiling plus fan-out TTL sized to total batch mining time. Includes a critical finding: the handoff's proposed "cursor loop over `URHC_BuildEvictSlicePlan`" is not achievable from this package — the contract has no such primitive.**
+
+**Critical finding, verified by reading the real on-chain contract source
+directly** (`describe-module` via Pythia's `/stoachain/read`), not assumed:
+`AQP-EVCT::URHC_BuildEvictSlicePlan(fvt-id, slice-count)` internally runs the
+exact same full `URHC_BuildEvictPlans` scan on EVERY call, then partitions the
+already-computed result — it provides zero per-call compute relief, and looping
+over it would multiply the already-heavy scan's cost by the slice count, strictly
+worse than one call. The underlying heavy readers (`RPS.URH_FvtPresentUsers`,
+`RPS.URHC_BuildInjectScorePlans`) take only `fvt-id`, no cursor/offset at all. A
+true unbounded-scale read fix requires an on-chain contract change — out of scope
+for this client package; flagged as a follow-up, not attempted as a loop that
+would not work.
+
+**Implemented instead — Part 1 (interim, validated live):** the plan-read gas
+ceiling is now fully decoupled from the write/block ceiling. New
+`PLAN_READ_GAS_CEILING = 100,000,000` (re-exported from `/server`); `dirtyReadPlan`
+no longer resolves via the live-`getBlockGasLimit`/`AUTO_GAS_CEILING` path
+`simulate`/`fire`/`submit` use — a `/local` read is never mined and buys no gas,
+and the node accepts a `/local` gasLimit up to >=1,000,000,000 with no rejection,
+returning in ~200ms regardless of the declared ceiling (gas is a cap, not a cost).
+All 5 plan-read call sites (`evict`/`unstall`/`stoa-wrap`/`stoa-unwrap`×2) stopped
+threading `ctx.config?.autoGasCeiling` (a write-side knob) into the read. Closes
+the two vaults the live test matrix showed failing (`OuroLpFarm` ~15M,
+`CustodiansVault` ~5-15M, both now comfortably under 100M) — not a fix for an
+unboundedly large vault (compute TIME, not gas, is the real ceiling on one
+whole-plan read), but correct for every vault size measured so far.
+
+**Part 2 (write-phase fan-out):** already correct — confirmed no artificial cap
+exists anywhere in the per-leg `CC_EvictSingleReward` fan-out; no change needed.
+
+**Part 3 (TTL sizing), implemented:** new `pure/fanout-ttl.ts`
+(`estimateFanoutTtlSeconds`) sizes a fanned-out batch's `ttl` to its own estimated
+total mining duration (`legCount * perLegGas / chainThroughput * safetyFactor`,
+floored at the step's configured base, capped below Chainweb's own ttl ceiling) —
+verified by reading the real engine that every leg of a parallel step is submitted
+within the SAME `driveRunOnce` pass (fast, sequential network round-trips, never
+waiting for confirmation between legs), so all legs' `creationTime` land in the
+same short window regardless of N while MINING is the slow part — a fixed 600s
+step ttl was never audited against an N-leg batch's total mining time, silently
+dropping the tail once it exceeds that window. Applied only to the fanned-out legs
+(the single combined `CC_FullEvictRewards` leg is always exactly one transaction,
+unaffected).
+
+**Flagged, not fixed — the barrier-deadline re-plan risk:** read `run-advance.ts`/
+`runs-driver.ts` directly and confirmed `RUN_STEP_DEADLINE_MS` (10 min default, the
+whole-step barrier timeout, separate from a tx's own `ttl`) triggers an
+unconditional re-plan for any `mode:'planner'` step once it passes with the barrier
+unmet — with no check for whether outstanding legs are merely `submitted`
+(honestly in-flight) rather than genuinely stuck. For `evictPlanner`, this could
+re-include still-outstanding beneficiaries in a new leg generation — genuine
+duplicate submission for a large fan-out whose mining time exceeds the deadline.
+Immediate mitigation needs no code change: `runStepDeadlineMs` is already a
+configurable `Config` field; raise it for any evict-heavy cronoton. The deeper fix
+(teaching the deadline check to distinguish stuck-from-draining) would touch
+`run-advance.ts`'s core, heavily-reviewed decision function — every cronoton run's
+blast radius, not just evict's — deliberately left for its own dedicated
+shape→plan→build→review cycle rather than a late addition here.
+
+Reviewed via nectar (two focused passes, proportionate to the business-logic
+weight): no findings on either the ceiling-decoupling or TTL-sizing change —
+confirmed the 3 write-side `resolveCeiling` callers are untouched, confirmed no
+other file derives a plan-read ceiling from write-side config, independently
+hand-verified the TTL arithmetic, confirmed the shallow-copy fan-out config never
+mutates the shared step config and is computed only on the fan-out path, and
+confirmed no stale doc describes the old shared-ceiling behavior as current.
+**1674 specs pass.**
+
 ## 0.28.2 — 2026-12-04
 
 **PATCH — 0.28.1 was dead on arrival in production: its gas-exceeded regex required a space that the real on-chain message never has, so it never matched and the fan-out fix never engaged.**

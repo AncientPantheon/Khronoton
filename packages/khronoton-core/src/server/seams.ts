@@ -314,6 +314,32 @@ export const TICK_INTERVAL_MS = 30_000;
 export const LISTEN_TIMEOUT_MS = 300_000;
 /** Default auto-gas simulation ceiling — {@link Config.autoGasCeiling}. */
 export const AUTO_GAS_CEILING = 2_000_000;
+/**
+ * The gasLimit {@link dirtyReadPlan} (in `executor.ts`) declares for a PURE,
+ * never-mined `/local` plan read — deliberately a SEPARATE, much larger
+ * constant than {@link AUTO_GAS_CEILING}, never derived from it or from any
+ * caller's `Config.autoGasCeiling` (see docs/work/aqp-evict-scale-aware/
+ * design.md). `AUTO_GAS_CEILING` bounds a MINED transaction's real block
+ * budget; a `dirtyRead` is never mined and buys no gas, so tying its limit
+ * to the block ceiling (as `dirtyReadPlan` used to, via `resolveCeiling`)
+ * was always a borrowed convenience, not a real constraint — and it broke
+ * live: Ouronet's own heavy, user-count-scaling plan reads (`URHC_BuildEvictPlans`
+ * et al.) measured 5,000,000-15,000,000+ gas on real vaults, well past the
+ * 2,000,000 block ceiling, so every such read failed with "Gas limit
+ * exceeded" despite costing nothing and never touching a block. Validated
+ * live against the node itself: a `/local` read accepts a `gasLimit` up to
+ * at least 1,000,000,000 with no rejection, and returns in ~200ms regardless
+ * of the declared ceiling (the ceiling is a CAP, not a cost) — 100,000,000
+ * is a generous, safe near-term figure, ~7× the heaviest measured real read.
+ * This is NOT a scaling fix for an unboundedly large vault (a read whose
+ * REAL compute cost approaches this ceiling would hit the node's `/local`
+ * TIME limit long before the gas figure matters) — it is the correct fix
+ * for every vault size measured so far, with the actual unbounded-scale fix
+ * requiring an on-chain contract change this package cannot make (see the
+ * design doc for why `AQP-EVCT::URHC_BuildEvictSlicePlan` does not provide
+ * one today).
+ */
+export const PLAN_READ_GAS_CEILING = 100_000_000;
 /** Default single-transaction gas guard — {@link Config.singleTxGasGuard}. */
 export const SINGLE_TX_GAS_GUARD = 1_600_000;
 /** Default max cronotons processed per tick — {@link Config.tickBatchLimit}. */

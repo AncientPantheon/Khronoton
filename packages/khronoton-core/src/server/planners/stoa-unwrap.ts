@@ -154,7 +154,6 @@ export const stoaUnwrapPlanner: StepPlanner = async (
     config.chainId,
     `(${dalos}.UR_AccountStoa (read-string "patron"))`,
     { patron: patronAccount },
-    ctx.config?.autoGasCeiling,
   );
   if (!resolveResult.ok) {
     throw new Error(resolveResult.error ?? "UR_AccountStoa read failed");
@@ -177,7 +176,6 @@ export const stoaUnwrapPlanner: StepPlanner = async (
     config.chainId,
     '(try false (coin.get-balance (read-string "target")))',
     { target: targetAccount },
-    ctx.config?.autoGasCeiling,
   );
   if (!existenceResult.ok) {
     throw new Error(existenceResult.error ?? "coin.get-balance existence probe failed");

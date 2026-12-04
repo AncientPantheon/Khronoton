@@ -15,7 +15,7 @@ import { describe, it, expect, beforeEach, vi } from "vitest";
 import { executeCodexTransaction, dirtyReadPlan, __clearCeilingCacheForTests } from "./executor.js";
 import type { ExecutorCtx } from "./executor.js";
 import type { ChainRuntime, ChainClient, KeyResolver } from "./seams.js";
-import { AUTO_GAS_CEILING } from "./seams.js";
+import { AUTO_GAS_CEILING, PLAN_READ_GAS_CEILING } from "./seams.js";
 import type { CodexTxDefinition } from "./types.js";
 import { declareGasLimit } from "./pure/gas-declaration.js";
 
@@ -1369,35 +1369,43 @@ describe(
       },
     );
 
-    it("falls back to AUTO_GAS_CEILING for the gasLimit when the client has no getBlockGasLimit (this fixture's own client)", async () => {
-      dirtyRead.mockResolvedValueOnce({ result: { status: "success", data: [] } });
+    it(
+      "defaults to PLAN_READ_GAS_CEILING (100,000,000), NEVER AUTO_GAS_CEILING (the 2,000,000 WRITE/block ceiling) — regression for the bug where a plan read's gasLimit was tied to the same ceiling a MINED write uses, so Ouronet's own heavy, user-count-scaling plan reads (measured live at 5,000,000-15,000,000+ gas) failed with 'Gas limit exceeded' despite costing nothing and never touching a block",
+      async () => {
+        dirtyRead.mockResolvedValueOnce({ result: { status: "success", data: [] } });
 
-      await dirtyReadPlan(mockRuntime, "0", "(x.READ)", {});
+        await dirtyReadPlan(mockRuntime, "0", "(x.READ)", {});
 
-      const setMetaCall = findCall("setMeta");
-      const meta = setMetaCall?.args[0] as { gasLimit?: number } | undefined;
-      expect(meta?.gasLimit).toBe(AUTO_GAS_CEILING);
-    });
+        const setMetaCall = findCall("setMeta");
+        const meta = setMetaCall?.args[0] as { gasLimit?: number } | undefined;
+        expect(meta?.gasLimit).toBe(PLAN_READ_GAS_CEILING);
+        expect(meta?.gasLimit).not.toBe(AUTO_GAS_CEILING);
+      },
+    );
 
-    it("prefers a live client.getBlockGasLimit() value over the static AUTO_GAS_CEILING fallback", async () => {
-      dirtyRead.mockResolvedValueOnce({ result: { status: "success", data: [] } });
-      const getBlockGasLimit = vi.fn(async () => 150_000);
-      createClient.mockReturnValueOnce({
-        dirtyRead,
-        submit,
-        listen,
-        preflightRead,
-        getBlockGasLimit,
-      } as unknown as ReturnType<typeof createClient>);
+    it(
+      "NEVER calls client.getBlockGasLimit — a /local-only read's ceiling is a fixed constant, fully decoupled from the live/mined block limit (unlike simulate/fire/submit's own resolveCeiling, which DOES consult it for a real mined-write budget)",
+      async () => {
+        dirtyRead.mockResolvedValueOnce({ result: { status: "success", data: [] } });
+        const getBlockGasLimit = vi.fn(async () => 150_000);
+        createClient.mockReturnValueOnce({
+          dirtyRead,
+          submit,
+          listen,
+          preflightRead,
+          getBlockGasLimit,
+        } as unknown as ReturnType<typeof createClient>);
 
-      await dirtyReadPlan(mockRuntime, "0", "(x.READ)", {});
+        await dirtyReadPlan(mockRuntime, "0", "(x.READ)", {});
 
-      const setMetaCall = findCall("setMeta");
-      const meta = setMetaCall?.args[0] as { gasLimit?: number } | undefined;
-      expect(meta?.gasLimit).toBe(150_000);
-    });
+        expect(getBlockGasLimit).not.toHaveBeenCalled();
+        const setMetaCall = findCall("setMeta");
+        const meta = setMetaCall?.args[0] as { gasLimit?: number } | undefined;
+        expect(meta?.gasLimit).toBe(PLAN_READ_GAS_CEILING);
+      },
+    );
 
-    it("an explicit ceilingOverride argument wins outright over both the live fetch and the static fallback", async () => {
+    it("an explicit ceilingOverride argument wins outright over the PLAN_READ_GAS_CEILING default", async () => {
       dirtyRead.mockResolvedValueOnce({ result: { status: "success", data: [] } });
 
       await dirtyReadPlan(mockRuntime, "0", "(x.READ)", {}, 999_999);

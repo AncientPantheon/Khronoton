@@ -1,0 +1,89 @@
+/**
+ * fanout-ttl — sizes a fanned-out batch of legs' transaction `ttl` to the
+ * batch's own estimated TOTAL mining duration, not a fixed per-step default.
+ * No DB, no chain client, no I/O — pure arithmetic, following this
+ * directory's own convention (`split-plan.ts`/`run-advance.ts`).
+ *
+ * See docs/work/aqp-evict-scale-aware/design.md ("PART 3") for the full
+ * rationale. Summary: `evictPlanner` (and any future planner that fans out
+ * N independent legs) submits every leg of a `mode:'planner'` step's
+ * current generation SEQUENTIALLY within one `driveRunOnce` pass
+ * (`runs-driver.ts`'s `advanceRun` returns one `submit-leg` action per
+ * pending leg; the driver's own `for...of` loop awaits each `submit` call
+ * in turn, never `Promise.all`) — each leg's own `creationTime` is stamped
+ * FRESH at that call (see `buildTransaction`'s own doc), but because pure
+ * network submission is fast relative to MINING, all N legs' `creationTime`
+ * values land within the same short window regardless of N. `ttl` is
+ * measured from EACH leg's own `creationTime`, not from when it actually
+ * gets mined — so if the chain's own throughput means the FULL batch takes
+ * longer to mine than one leg's configured `ttl`, legs mined after that
+ * window expire in the mempool before inclusion, silently dropping the
+ * batch's tail. A fixed step `ttl` (the pre-existing default, 600s) was
+ * sized for ONE transaction, never audited against an N-leg fan-out's
+ * total mining time.
+ */
+
+/**
+ * Chain 0's own measured throughput: a 2,000,000 gas block ceiling, ~30s
+ * per block (see docs/work/aqp-evict-scale-aware/design.md's own worked
+ * examples). Every leg lands on chain 0 — evict fan-out legs are never
+ * parallelizable across the braid — so this is the real bottleneck.
+ */
+export const CHAIN_GAS_PER_SECOND = 2_000_000 / 30;
+
+/**
+ * The heaviest measured per-leg cost for a `CC_EvictSingleReward` leg — a
+ * triplet/coil-lane evict, per the live measurement this constant is named
+ * for. Deliberately the HEAVY end (not an average): sizing ttl is a
+ * never-underestimate problem — a too-short ttl silently drops legs, a
+ * too-long one costs nothing (Chainweb's own max ttl is ~2 days, far above
+ * any realistic batch).
+ */
+export const EVICT_HEAVY_LEG_GAS = 150_000;
+
+/** Chainweb's own protocol-level ttl ceiling (2 days), in seconds. */
+export const CHAINWEB_MAX_TTL_SECONDS = 2 * 24 * 60 * 60;
+
+/** Kept below {@link CHAINWEB_MAX_TTL_SECONDS} by this margin — never emit
+ *  a ttl right at (or over) the hard protocol ceiling. */
+const TTL_SAFETY_MARGIN_SECONDS = 60 * 60;
+
+export interface EstimateFanoutTtlOptions {
+  /** How many independent legs this fan-out submits. */
+  legCount: number;
+  /** Per-leg gas estimate; defaults to {@link EVICT_HEAVY_LEG_GAS} (the
+   *  never-underestimate heavy case). */
+  perLegGas?: number;
+  /** Chain throughput in gas/second; defaults to {@link CHAIN_GAS_PER_SECOND}. */
+  gasPerSecond?: number;
+  /** Multiplier applied to the raw estimated mining duration; defaults to
+   *  2 (a generous margin — Chainweb's own max ttl gives ample headroom,
+   *  so there is no cost to erring high). */
+  safetyFactor?: number;
+  /** The step's own configured ttl (seconds) — the floor this never
+   *  shrinks below, so a small fan-out (or a single-leg step) is
+   *  byte-identical to before this function existed. */
+  baseTtlSeconds: number;
+}
+
+/**
+ * `ttl >= (legCount * perLegGas) / gasPerSecond * safetyFactor`, floored at
+ * `baseTtlSeconds` (never shrinks a step's own configured ttl) and capped
+ * at `CHAINWEB_MAX_TTL_SECONDS - TTL_SAFETY_MARGIN_SECONDS` (never emits an
+ * invalid/rejectable ttl, however large `legCount` grows).
+ */
+export function estimateFanoutTtlSeconds(options: EstimateFanoutTtlOptions): number {
+  const {
+    legCount,
+    perLegGas = EVICT_HEAVY_LEG_GAS,
+    gasPerSecond = CHAIN_GAS_PER_SECOND,
+    safetyFactor = 2,
+    baseTtlSeconds,
+  } = options;
+  if (legCount <= 0) return baseTtlSeconds;
+
+  const estimatedMiningSeconds = (legCount * perLegGas) / gasPerSecond;
+  const withMargin = Math.ceil(estimatedMiningSeconds * safetyFactor);
+  const floored = Math.max(baseTtlSeconds, withMargin);
+  return Math.min(floored, CHAINWEB_MAX_TTL_SECONDS - TTL_SAFETY_MARGIN_SECONDS);
+}

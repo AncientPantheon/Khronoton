@@ -31,6 +31,7 @@
  * path, which would otherwise run the full buy-gas pipeline on a pure read.
  */
 import { executeCodexTransaction, dirtyReadPlan } from "../executor.js";
+import { estimateFanoutTtlSeconds } from "../pure/fanout-ttl.js";
 import type { CodexCronotonStepRow } from "../store/steps.js";
 import type { CodexGasPayer, CodexSigner, CodexTxConfig } from "../types.js";
 import {
@@ -247,7 +248,6 @@ export const evictPlanner: StepPlanner = async (
     config.chainId,
     `(${evct}.URHC_BuildEvictPlans (read-string "fvt-id"))`,
     { "fvt-id": fvtId },
-    ctx.config?.autoGasCeiling,
   );
   if (!result.ok) {
     throw new Error(result.error ?? "evict plan read failed");
@@ -287,10 +287,27 @@ export const evictPlanner: StepPlanner = async (
     throw new Error(fullResult.error ?? "CC_FullEvictRewards simulation failed");
   }
 
+  // Every leg of this fan-out is submitted SEQUENTIALLY within the SAME
+  // `driveRunOnce` pass (`run-advance.ts`'s `advanceRun` returns one
+  // `submit-leg` action per pending leg of a parallel step; the driver's
+  // own loop awaits each `submit` call in turn, never `Promise.all`), so
+  // all N legs' `creationTime` stamps land within the same short window
+  // regardless of N — submission is fast, MINING is the slow part, and
+  // `ttl` counts from each leg's own `creationTime`. A fixed step `ttl`
+  // (sized for ONE transaction) silently drops this batch's tail once
+  // total mining time exceeds it — see `pure/fanout-ttl.ts`'s own doc for
+  // the full mechanism. Only the FAN-OUT legs need this: `fullLeg` above is
+  // always exactly one transaction, never a multi-leg mining-duration
+  // concern, so its `config.ttl` is untouched.
+  const fanoutConfig: CodexTxConfig = {
+    ...config,
+    ttl: estimateFanoutTtlSeconds({ legCount: legs.length, baseTtlSeconds: config.ttl }),
+  };
+
   return legs.map(
     (leg): PlannedLeg => ({
       pactCode: `(${talos}.AQP-EVCT|CC_EvictSingleReward (read-string "patron") (read-string "executor") (read-string "fvt-id") (read-string "beneficiary") (read-integer "score-entity-type") (read-string "score-entity-id") (read-string "reward-dptf-id"))`,
-      config,
+      config: fanoutConfig,
       payload: {
         patron: patronAccount,
         executor,
