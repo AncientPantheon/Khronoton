@@ -42,6 +42,7 @@ export type {
   ChainCommitView,
   ChainStepSimResult,
   ChainSimulateView,
+  ChainSimulateHooks,
 } from "./chain.js";
 export { commitChainedCronoton, simulateChain } from "./chain.js";
 

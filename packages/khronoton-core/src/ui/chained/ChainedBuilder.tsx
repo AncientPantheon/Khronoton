@@ -12,8 +12,10 @@
  * filmstrip, which could blow out the page's height on a long chain; now
  * they're bounded + internally scrollable INSIDE this pane, subject to the
  * exact same fit/eviction math as any other pane (see `ensurePaneVisible`,
- * which forces it on screen after a successful Simulate the same way a
- * manual toggle-click would).
+ * which forces it on screen the moment Simulate is CLICKED — not after it
+ * resolves — the same way a manual toggle-click would; a streaming run's
+ * live progress needs the pane visible for its whole duration, not only
+ * revealed once there's nothing left to report progress on).
  *
  * The Pact pane and the Fields pane both reflect the SELECTED step (the
  * rail's selection). The Fields pane is itself split into two tabs — "Step
@@ -27,7 +29,13 @@
  *
  * Commit routing: exactly ONE `single` step + no variant → `adapter.commit`
  * (a plain single cronoton, the "Step 0" case); otherwise → `adapter.commitChain`.
- * Whole-chain dry-run → `adapter.simulateChain`. EDIT mode (`editId` set)
+ * Whole-chain dry-run → `adapter.simulateChain`, or, when the injected
+ * adapter provides it, the STREAMING `adapter.simulateChainStream` instead —
+ * same final result either way, but the latter reports live per-step AND
+ * per-leg progress while it runs (see `handleSimulate`'s own doc for why
+ * per-leg matters: a single planner step fanning out into many legs, e.g.
+ * 172 signed `/local` round trips, is the real freeze a per-step-only
+ * signal would miss). EDIT mode (`editId` set)
  * overrides all of this: Save always goes through `adapter.updateChain`
  * with the chain shape, regardless of step count or variant — the existing
  * row was created through the chain store, so an edit must update through
@@ -37,6 +45,7 @@ import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, 
 
 import type {
   ChainCommitBody,
+  ChainSimulateHooks,
   ChainSimulateView,
   CodexSignerDescriptor,
   CommitBody,
@@ -628,6 +637,19 @@ export function ChainedBuilder({
   const [committing, setCommitting] = useState(false);
   const [sim, setSim] = useState<ChainSimulateView | null>(null);
   const [simulating, setSimulating] = useState(false);
+  // Live progress while a STREAMING dry run (`adapter.simulateChainStream`)
+  // is in flight — `legDone`/`legTotal` are present ONLY while the current
+  // step is a planner mid-fan-out (cleared by every `onStepStart`, so a
+  // later `mode:'single'` step never inherits a stale leg counter from an
+  // earlier planner step). `null` whenever no streaming run is in flight
+  // (including the whole non-streaming `simulateChain` fallback path, which
+  // never touches this at all).
+  const [simProgress, setSimProgress] = useState<{
+    stepIndex: number;
+    stepTotal: number;
+    legDone?: number;
+    legTotal?: number;
+  } | null>(null);
 
   // Raw JSON pane's unlock/paste/import affordance (the pane itself stays
   // read-only — this is a separate, explicit "load a new state" flow).
@@ -1021,27 +1043,84 @@ export function ChainedBuilder({
   }, [adapter, commitBody, config.onNeedConfirm, editId, isEdit, isSingleCronoton, onDone, singleCronotonBody, state]);
 
   // ── Simulate the whole chain ─────────────────────────────────────────────────
+  // Prefers `adapter.simulateChainStream` (per-step AND per-leg progress —
+  // the real win for a single step that fans out into many legs, e.g. 172)
+  // when the injected adapter provides it; falls back to the one-shot
+  // `adapter.simulateChain` otherwise, unchanged. Either way the FINAL `sim`
+  // is always the real resolved `ChainSimulateView` — the hooks below only
+  // ever drive `simProgress` (the live top line) and an INCREMENTAL `sim`
+  // (reusing `SimPanel`'s own rendering as cards fill in), never a second,
+  // possibly-divergent source of truth for the actual result.
   const handleSimulate = useCallback(async () => {
-    if (!adapter.simulateChain) {
+    if (!adapter.simulateChain && !adapter.simulateChainStream) {
       window.alert("This backend does not support whole-chain simulation (no simulateChain).");
       return;
     }
     setSimulating(true);
     setSim(null);
+    setSimProgress(null);
+    // Shown immediately, not only once the whole dry run resolves — a long
+    // streaming run needs its progress line visible THE WHOLE TIME it's
+    // running, not just revealed at the very end once there's nothing left
+    // to report progress on.
+    ensurePaneVisible("result");
     try {
-      const res = await runGated((opts) => adapter.simulateChain!(chainedBuilderToCommit(state), opts), {
-        onNeedConfirm: config.onNeedConfirm,
-      });
+      const body = chainedBuilderToCommit(state);
+      let res: ChainSimulateView;
+      if (adapter.simulateChainStream) {
+        const partial: ChainSimulateView = { ok: true, steps: [] };
+        const hooks: ChainSimulateHooks = {
+          onStart: (info) => setSimProgress({ stepIndex: 0, stepTotal: info.stepTotal }),
+          onSingleTx: (singleTx) => {
+            partial.singleTx = singleTx;
+            setSim({ ...partial, steps: [...partial.steps] });
+          },
+          onStepStart: (p) => setSimProgress({ stepIndex: p.stepIndex, stepTotal: p.stepTotal }),
+          onLeg: (p) =>
+            // `simulateChainBody`'s own guaranteed walk order always fires
+            // `onStepStart` for this exact step before any of its `onLeg`
+            // events, so `prev` is never actually null on this package's
+            // own direct call path — this fallback exists only in case a
+            // HOST's real transport (NDJSON/SSE/…, entirely outside this
+            // package's control) ever drops/reorders that earlier event;
+            // `p.stepIndex + 1` is a last-resort guess (never accurate, but
+            // never worse than showing nothing).
+            setSimProgress((prev) => ({
+              stepIndex: p.stepIndex,
+              stepTotal: prev?.stepTotal ?? p.stepIndex + 1,
+              legDone: p.legDone,
+              legTotal: p.legTotal,
+            })),
+          onStep: (step) => {
+            partial.steps = [...partial.steps, step];
+            partial.ok = partial.steps.every((s) => s.ok);
+            setSim({ ...partial, steps: [...partial.steps] });
+          },
+        };
+        res = await runGated((opts) => adapter.simulateChainStream!(body, hooks, opts), {
+          onNeedConfirm: config.onNeedConfirm,
+        });
+      } else {
+        res = await runGated((opts) => adapter.simulateChain!(body, opts), {
+          onNeedConfirm: config.onNeedConfirm,
+        });
+      }
       setSim(res);
-      // Surface the dry-run output where it actually lives now (the "Result"
-      // pane, bounded + internally scrollable) — mirrors the old behavior of
-      // always showing it the moment Simulate succeeds, just inside a pane
-      // slot instead of an unbounded block below the whole filmstrip.
-      ensurePaneVisible("result");
     } catch (e) {
+      // A streaming run may have already populated `sim` incrementally
+      // (via `onSingleTx`/`onStep`) before the call ultimately rejected —
+      // e.g. a transport drop mid-stream. `ensurePaneVisible` above made
+      // the Result pane visible up front specifically so progress stays on
+      // screen the whole time a stream runs, so a failure MUST actively
+      // clear that partial state here — otherwise it renders identically
+      // to a genuine (if small) complete result instead of nothing, which
+      // is strictly worse than the pre-streaming behavior (`sim` was always
+      // still `null` on a failure, since nothing had been set yet).
+      setSim(null);
       window.alert(errorMessage(e));
     } finally {
       setSimulating(false);
+      setSimProgress(null);
     }
   }, [adapter, config.onNeedConfirm, state, ensurePaneVisible]);
 
@@ -1552,6 +1631,14 @@ export function ChainedBuilder({
                   <div style={{ ...panel, flex: 1, display: "flex", flexDirection: "column", minHeight: 0 }}>
                     <div style={colTitle}>Result</div>
                     <div style={{ flex: 1, minHeight: 0, overflowY: "auto", display: "flex", flexDirection: "column", gap: 14 }}>
+                      {simulating && simProgress && (
+                        <p style={{ fontSize: 11, color: "var(--khr-text-dim)", margin: 0 }}>
+                          Simulating step {simProgress.stepIndex + 1}/{simProgress.stepTotal}
+                          {typeof simProgress.legDone === "number" && typeof simProgress.legTotal === "number"
+                            ? ` · leg ${simProgress.legDone}/${simProgress.legTotal}`
+                            : ""}
+                        </p>
+                      )}
                       {sim && <SimPanel sim={sim} cronotonName={state.name} />}
                       {isEdit && editId && adapter.listRuns && adapter.listRunLegs && (
                         <RunHistory id={editId} cronotonName={state.name} steps={state.steps} adapter={adapter} />

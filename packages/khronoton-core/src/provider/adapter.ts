@@ -43,7 +43,12 @@ import type { CommitBody, CodexSignerDescriptor } from "../handlers/index.js";
 // the handlers' confirm gate raises, never a private copy (REQ-G01).
 export { NeedsConfirmError } from "../handlers/context.js";
 
-import type { ChainCommitBody, ChainCommitView, ChainSimulateView } from "../handlers/chain.js";
+import type {
+  ChainCommitBody,
+  ChainCommitView,
+  ChainSimulateHooks,
+  ChainSimulateView,
+} from "../handlers/chain.js";
 
 // ── Request-side shapes ───────────────────────────────────────────────────────
 
@@ -290,6 +295,28 @@ export interface KhronotonAdapter {
    * {@link commitChain}.
    */
   simulateChain?(body: ChainCommitBody, opts?: ConfirmOpts): Promise<ChainSimulateView>;
+  /**
+   * STREAMING whole-chain dry run — same semantics and the SAME final
+   * {@link ChainSimulateView} as {@link simulateChain}, but the host can
+   * report live progress via `hooks` while the run is in flight (per-step
+   * AND per-leg — a single `mode:'planner'` step that fans out into many
+   * legs, e.g. 172 signed `/local` round trips, is the real freeze a
+   * per-step-only signal would miss; see {@link ChainSimulateHooks}).
+   * OPTIONAL: the `ChainedBuilder` uses this when the injected adapter
+   * provides it, falling back to the one-shot {@link simulateChain}
+   * otherwise — no regression for an adapter that never implements it.
+   * Deliberately NOT in `REQUIRED_METHODS`, same posture as
+   * {@link simulateChain} itself. The TRANSPORT (how hook events actually
+   * arrive — a chunked NDJSON response, SSE, a WebSocket, …) is entirely
+   * the adapter IMPLEMENTOR's concern; this seam only guarantees the hook
+   * shape and that the resolved value is the real final result, never a
+   * second, possibly-divergent source of truth from the streamed events.
+   */
+  simulateChainStream?(
+    body: ChainCommitBody,
+    hooks: ChainSimulateHooks,
+    opts?: ConfirmOpts,
+  ): Promise<ChainSimulateView>;
   /**
    * Update an EXISTING chained cronoton in place (the `ChainedBuilder` edit-mode
    * Save action — `editId` set, never `commitChain`). OPTIONAL, same as

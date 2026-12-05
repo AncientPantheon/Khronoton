@@ -15,7 +15,11 @@ import { registerStepPlanner } from "./planners/registry.js";
 import type { PlannedLeg } from "./planners/registry.js";
 import type { ChainRuntime, KeyResolver } from "./seams.js";
 import type { CodexTxConfig, SimulateResult } from "./types.js";
-import { simulateChainBody, type SimulateChainInput } from "./chain-simulate.js";
+import {
+  simulateChainBody,
+  type SimulateChainInput,
+  type SimulateChainHooks,
+} from "./chain-simulate.js";
 
 // The executor is mocked wholesale, so the runtime/resolver are never actually
 // exercised — `resolvePlannerFor` only reads `runtime`/`resolver`/`config` to
@@ -334,3 +338,177 @@ describe("simulateChainBody — the signed whole-chain dry run", () => {
 function input2Steps(): SimulateChainInput {
   return { steps: [single("(a)"), single("(b)")] };
 }
+
+describe("simulateChainBody — observation hooks (streaming progress)", () => {
+  it("fires onStart exactly once, up front, with stepTotal and hasSingleTx — before any step work starts", async () => {
+    const calls: string[] = [];
+    const hooks: SimulateChainHooks = {
+      onStart: (info) => calls.push(`start:${info.stepTotal}:${info.hasSingleTx}`),
+      onStepStart: (p) => calls.push(`stepStart:${p.stepIndex}`),
+    };
+
+    await simulateChainBody(input2Steps(), ctx, hooks);
+
+    expect(calls[0]).toBe("start:2:false");
+    expect(calls.filter((c) => c.startsWith("start:"))).toHaveLength(1);
+  });
+
+  it("reports hasSingleTx: true when a singleTxFirst variant is present", async () => {
+    simSpy.mockResolvedValueOnce(okSim(true, 420) as never); // the variant
+    simSpy.mockResolvedValueOnce(okSim("5.0") as never); // step 0
+    const starts: unknown[] = [];
+
+    await simulateChainBody(
+      {
+        singleTxFirst: { pactCode: "(all-in-one)", config: CONFIG, gasPayer: leg.gasPayer, signers: leg.signers },
+        steps: [single("(step)")],
+      },
+      ctx,
+      { onStart: (info) => starts.push(info) },
+    );
+
+    expect(starts).toEqual([{ stepTotal: 1, hasSingleTx: true }]);
+  });
+
+  it("fires onSingleTx once, after the stx probe, with the SAME outcome the result reports under singleTx", async () => {
+    simSpy.mockResolvedValueOnce(okSim(true, 420) as never);
+    simSpy.mockResolvedValueOnce(okSim("5.0") as never);
+    let received: unknown;
+
+    const res = await simulateChainBody(
+      {
+        singleTxFirst: { pactCode: "(all-in-one)", config: CONFIG, gasPayer: leg.gasPayer, signers: leg.signers },
+        steps: [single("(step)")],
+      },
+      ctx,
+      { onSingleTx: (stx) => (received = stx) },
+    );
+
+    expect(received).toEqual(res.singleTx);
+  });
+
+  it("never fires onSingleTx when there is no singleTxFirst variant", async () => {
+    const onSingleTx = vi.fn();
+
+    await simulateChainBody(input2Steps(), ctx, { onSingleTx });
+
+    expect(onSingleTx).not.toHaveBeenCalled();
+  });
+
+  it("fires onStepStart before each step, in order, with the right stepIndex/stepTotal/mode", async () => {
+    const starts: Array<{ stepIndex: number; stepTotal: number; mode: string }> = [];
+
+    await simulateChainBody(input2Steps(), ctx, { onStepStart: (p) => starts.push(p) });
+
+    expect(starts).toEqual([
+      { stepIndex: 0, stepTotal: 2, mode: "single" },
+      { stepIndex: 1, stepTotal: 2, mode: "single" },
+    ]);
+  });
+
+  it("fires onStep once per step, after that step's outcome is pushed, with the SAME outcome the result carries at that index", async () => {
+    const seen: unknown[] = [];
+
+    const res = await simulateChainBody(input2Steps(), ctx, {
+      onStep: (step) => seen.push(step),
+    });
+
+    expect(seen).toEqual(res.steps);
+  });
+
+  it(
+    "fires onLeg once per planned leg, in submit order, with legDone/legTotal — THE hook that unfreezes a large fan-out step (the real case: 172 legs)",
+    async () => {
+      registerStepPlanner("test.sim-fanout", async () => ({ legs: [leg, leg, leg] }));
+      const legEvents: Array<{ stepIndex: number; legDone: number; legTotal: number }> = [];
+
+      await simulateChainBody(
+        {
+          steps: [
+            {
+              mode: "planner",
+              plannerName: "test.sim-fanout",
+              plannerParams: {},
+              config: CONFIG,
+              signers: leg.signers,
+              gasPayer: leg.gasPayer,
+            },
+          ],
+        },
+        ctx,
+        { onLeg: (p) => legEvents.push(p) },
+      );
+
+      expect(legEvents).toEqual([
+        { stepIndex: 0, legDone: 1, legTotal: 3 },
+        { stepIndex: 0, legDone: 2, legTotal: 3 },
+        { stepIndex: 0, legDone: 3, legTotal: 3 },
+      ]);
+    },
+  );
+
+  it("never fires onLeg for a mode:'single' step (no legs to fan out)", async () => {
+    const onLeg = vi.fn();
+
+    await simulateChainBody(input2Steps(), ctx, { onLeg });
+
+    expect(onLeg).not.toHaveBeenCalled();
+  });
+
+  it(
+    "a throwing hook is swallowed (best-effort) and never breaks the simulation or changes its result",
+    async () => {
+      const throwing: SimulateChainHooks = {
+        onStart: () => {
+          throw new Error("consumer bug in onStart");
+        },
+        onStepStart: () => {
+          throw new Error("consumer bug in onStepStart");
+        },
+        onStep: () => {
+          throw new Error("consumer bug in onStep");
+        },
+        onLeg: () => {
+          throw new Error("consumer bug in onLeg");
+        },
+        onSingleTx: () => {
+          throw new Error("consumer bug in onSingleTx");
+        },
+      };
+      registerStepPlanner("test.sim-fanout-throwing", async () => ({ legs: [leg] }));
+      simSpy.mockResolvedValueOnce(okSim(true, 420) as never); // the variant
+      simSpy.mockResolvedValueOnce(okSim("5.0") as never); // the fan-out leg
+
+      const withoutHooks = await simulateChainBody(
+        {
+          singleTxFirst: { pactCode: "(x)", config: CONFIG, gasPayer: leg.gasPayer, signers: leg.signers },
+          steps: [
+            { mode: "planner", plannerName: "test.sim-fanout-throwing", plannerParams: {}, config: CONFIG, signers: leg.signers, gasPayer: leg.gasPayer },
+          ],
+        },
+        ctx,
+      );
+      simSpy.mockResolvedValueOnce(okSim(true, 420) as never);
+      simSpy.mockResolvedValueOnce(okSim("5.0") as never);
+
+      const withThrowingHooks = await simulateChainBody(
+        {
+          singleTxFirst: { pactCode: "(x)", config: CONFIG, gasPayer: leg.gasPayer, signers: leg.signers },
+          steps: [
+            { mode: "planner", plannerName: "test.sim-fanout-throwing", plannerParams: {}, config: CONFIG, signers: leg.signers, gasPayer: leg.gasPayer },
+          ],
+        },
+        ctx,
+        throwing,
+      );
+
+      expect(withThrowingHooks).toEqual(withoutHooks);
+    },
+  );
+
+  it("omitting hooks entirely (the existing call shape) still works — no regression for a caller that never passes a 3rd argument", async () => {
+    const res = await simulateChainBody(input2Steps(), ctx);
+
+    expect(res.ok).toBe(true);
+  });
+});

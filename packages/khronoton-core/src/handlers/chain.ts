@@ -156,6 +156,34 @@ export interface ChainSimulateView {
   error?: string;
 }
 
+/**
+ * Progress hooks for a STREAMING whole-chain simulate — the wire-shaped
+ * mirror of `server/chain-simulate.ts`'s `SimulateChainHooks` (same reason
+ * as {@link ChainSimulateView}'s own mirror above: the server layer never
+ * imports UP from `handlers`). A host implementing a streaming transport
+ * (e.g. a chunked NDJSON response, one line per hook event) decodes each
+ * event and re-dispatches it onto these same callbacks; the final resolved
+ * value is still the SAME {@link ChainSimulateView} a one-shot simulate
+ * would have returned — these are purely additive progress, never a second
+ * source of truth for the result.
+ *
+ * `onLeg` is the one that matters most: a single `mode:'planner'` step that
+ * fans out into many legs (each a signed `/local` round trip) is the real
+ * freeze a per-STEP-only progress signal would miss entirely.
+ */
+export interface ChainSimulateHooks {
+  /** Fired exactly once, before any step/variant work starts. */
+  onStart?(info: { stepTotal: number; hasSingleTx: boolean }): void;
+  /** Fired once, right after the singleTxFirst variant's probe resolves — only when the body supplied one. */
+  onSingleTx?(singleTx: NonNullable<ChainSimulateView["singleTx"]>): void;
+  /** Fired once per planned leg of a `mode:'planner'` step, as each leg's simulate resolves. */
+  onLeg?(p: { stepIndex: number; legDone: number; legTotal: number }): void;
+  /** Fired once per step, before that step's own work starts. */
+  onStepStart?(p: { stepIndex: number; stepTotal: number; mode: "single" | "planner" }): void;
+  /** Fired once per step, right after that step's outcome is finalized. */
+  onStep?(step: ChainStepSimResult, p: { stepIndex: number; stepTotal: number }): void;
+}
+
 // ── Runtime handlers ───────────────────────────────────────────────────────────
 //
 // The confirm-gated commit/simulate half of the chained-cronoton route surface —

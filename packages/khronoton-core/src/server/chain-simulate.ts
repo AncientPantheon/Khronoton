@@ -43,6 +43,14 @@
  * only reaches the chain (read-only) through the injected `ExecutorCtx`. Built-in
  * planners must be registered (importing anything from `/server` does this); a
  * consumer importing this module in isolation should import `/server` too.
+ *
+ * ── Streaming progress (`SimulateChainHooks`) ─────────────────────────────────
+ * `simulateChainBody` takes an OPTIONAL 3rd `hooks` argument — fired DURING
+ * this same walk, purely additive, never changing the returned result. For a
+ * big cronoton (a single planner step fanning out into many legs, each a
+ * signed `/local` round trip) this is what lets a host stream live progress
+ * instead of the caller staring at a frozen screen until the whole walk
+ * resolves. See {@link SimulateChainHooks}'s own doc for the full contract.
  */
 import { executeCodexTransaction, type ExecutorCtx } from "./executor.js";
 import { normalizePlannerResult, resolvePlannerFor } from "./planners/registry.js";
@@ -139,6 +147,52 @@ export interface ChainSimulationResult {
   error?: string;
 }
 
+/**
+ * Optional progress observation hooks for {@link simulateChainBody}, fired
+ * DURING the existing walk — purely additive, never affecting the returned
+ * {@link ChainSimulationResult} (omitted entirely, this is byte-identical to
+ * before these existed). Lets a long-running dry run (e.g. a 172-leg
+ * planner-step fan-out, each leg a signed `/local` round trip) stream
+ * incremental progress to an operator instead of staring at a frozen screen
+ * until the whole walk resolves.
+ *
+ * Every hook is BEST-EFFORT: {@link simulateChainBody} wraps each call so a
+ * throwing/misbehaving consumer can never derail the simulation it is only
+ * observing (see `safeHook` below).
+ *
+ * `onLeg` is the one that actually unfreezes a large fan-out step — per-STEP
+ * progress alone is not enough when a SINGLE step is the real freeze.
+ *
+ * The transport (how these events reach a UI — NDJSON lines, SSE, a
+ * WebSocket, …) is entirely the HOST's concern; this package only defines
+ * the hook shape and invokes it in walk order.
+ */
+export interface SimulateChainHooks {
+  /** Fired exactly once, before any step/variant work starts. */
+  onStart?(info: { stepTotal: number; hasSingleTx: boolean }): void;
+  /** Fired once, right after the singleTxFirst variant's probe resolves — only when `input.singleTxFirst` is present. */
+  onSingleTx?(singleTx: ChainSingleTxSimOutcome): void;
+  /** Fired once per planned leg of a `mode:'planner'` step, as each leg's simulate resolves. Never fired for a `mode:'single'` step (nothing to fan out). */
+  onLeg?(p: { stepIndex: number; legDone: number; legTotal: number }): void;
+  /** Fired once per step, before that step's own work starts. */
+  onStepStart?(p: { stepIndex: number; stepTotal: number; mode: "single" | "planner" }): void;
+  /** Fired once per step, right after that step's outcome is pushed onto the result. */
+  onStep?(step: ChainStepSimOutcome, p: { stepIndex: number; stepTotal: number }): void;
+}
+
+/**
+ * Invoke a hook if present, swallowing any throw — see {@link SimulateChainHooks}'s
+ * own doc for why: a hook observes the walk, it must never be able to break it.
+ */
+function safeHook<Args extends unknown[]>(hook: ((...args: Args) => void) | undefined, ...args: Args): void {
+  if (!hook) return;
+  try {
+    hook(...args);
+  } catch {
+    // Best-effort, deliberately silent — see this function's own doc.
+  }
+}
+
 function errMessage(err: unknown): string {
   return err instanceof Error ? err.message : String(err);
 }
@@ -205,6 +259,7 @@ async function simulatePlannerStep(
   pool: Record<string, unknown>,
   ctx: ExecutorCtx,
   outcome: ChainStepSimOutcome,
+  hooks: SimulateChainHooks | undefined,
 ): Promise<void> {
   const row = syntheticStepRow(step, stepIndex);
   const resolved = resolvePlannerFor(row, ctx, pool);
@@ -219,6 +274,8 @@ async function simulatePlannerStep(
   let gasUsed = 0;
   let allOk = true;
   let lastRaw: unknown;
+  const legTotal = normalized.legs.length;
+  let legDone = 0;
   for (const leg of normalized.legs) {
     const sim = await executeCodexTransaction(leg, "simulate", ctx);
     if (!sim.ok) {
@@ -227,6 +284,8 @@ async function simulatePlannerStep(
     }
     if (typeof sim.gasUsed === "number") gasUsed += sim.gasUsed;
     lastRaw = sim.rawResult;
+    legDone += 1;
+    safeHook(hooks?.onLeg, { stepIndex, legDone, legTotal });
   }
   // Zero legs = "nothing to do this pass" — the driver treats that as a cleared
   // barrier, so the dry run treats it as a passing step.
@@ -274,11 +333,14 @@ async function simulateSingleStep(
 export async function simulateChainBody(
   input: SimulateChainInput,
   ctx: ExecutorCtx,
+  hooks?: SimulateChainHooks,
 ): Promise<ChainSimulationResult> {
   // Prototype-less pool, exactly like the driver's `getYieldPool` — so a step
   // referencing `{"$yield":"toString"}` throws `YieldNotFoundError` rather than
   // silently resolving to `Object.prototype.toString`.
   const pool: Record<string, unknown> = Object.create(null);
+
+  safeHook(hooks?.onStart, { stepTotal: input.steps.length, hasSingleTx: Boolean(input.singleTxFirst) });
 
   let singleTx: ChainSingleTxSimOutcome | undefined;
   if (input.singleTxFirst) {
@@ -318,11 +380,15 @@ export async function simulateChainBody(
       // a hard failure by the same reasoning.
       singleTx = { ok: false, fits: false, hardFailure: true, error: errMessage(err) };
     }
+    // Fired once the stx probe resolves either way (success or the catch
+    // above) — `singleTx` is always assigned by this point.
+    safeHook(hooks?.onSingleTx, singleTx!);
   }
 
   const steps: ChainStepSimOutcome[] = [];
   for (let i = 0; i < input.steps.length; i++) {
     const step = input.steps[i];
+    safeHook(hooks?.onStepStart, { stepIndex: i, stepTotal: input.steps.length, mode: step.mode });
     const outcome: ChainStepSimOutcome = {
       stepIndex: i,
       mode: step.mode,
@@ -331,7 +397,7 @@ export async function simulateChainBody(
     };
     try {
       if (step.mode === "planner") {
-        await simulatePlannerStep(step, i, pool, ctx, outcome);
+        await simulatePlannerStep(step, i, pool, ctx, outcome, hooks);
       } else {
         await simulateSingleStep(step, pool, ctx, outcome);
       }
@@ -340,6 +406,7 @@ export async function simulateChainBody(
       outcome.error = errMessage(err);
     }
     steps.push(outcome);
+    safeHook(hooks?.onStep, outcome, { stepIndex: i, stepTotal: input.steps.length });
   }
 
   return {

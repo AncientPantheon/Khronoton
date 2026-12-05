@@ -18,7 +18,7 @@
 // gating states).
 
 import { describe, it, expect, afterEach, vi } from "vitest";
-import { render, screen, fireEvent, waitFor, cleanup } from "@testing-library/react";
+import { render, screen, fireEvent, waitFor, cleanup, act } from "@testing-library/react";
 
 // The live gas floor's optional peer, mocked so `useLiveGasFloor()` resolves a
 // fixed value instead of pulling the real WASM/crypto runtime (mirrors
@@ -87,7 +87,7 @@ import { ChainedBuilder } from "./ChainedBuilder.js";
 import { builderToCommit, makeEmptyBuilderState } from "../builder-state.js";
 import { chainedBuilderToCommit, jsonToChainedBuilderState } from "../chained-builder-state.js";
 import type { Access } from "../access.js";
-import type { ChainCommitBody } from "../../handlers/index.js";
+import type { ChainCommitBody, ChainSimulateHooks, ChainSimulateView } from "../../handlers/index.js";
 
 // Full-suite runs (100+ files, heavy parallel load) occasionally need more
 // than testing-library's 1000ms waitFor default — this file mounts a
@@ -1715,4 +1715,211 @@ describe("ChainedBuilder — bounded 'Result' pane (Simulate/Run-history no long
     const paneAncestor = dryRunNode.closest('[data-testid^="chained-builder-pane-"]');
     expect(paneAncestor?.getAttribute("data-testid")).toBe("chained-builder-pane-result");
   });
+});
+
+describe("ChainedBuilder — streaming whole-chain dry run (adapter.simulateChainStream)", () => {
+  const FINAL: ChainSimulateView = {
+    ok: true,
+    steps: [{ stepIndex: 0, mode: "planner", ok: true, plannedCount: 172 }],
+  };
+
+  it(
+    "uses simulateChainStream (not simulateChain) when the adapter provides both",
+    async () => {
+      const simulateChain = vi.fn(async () => FINAL);
+      const simulateChainStream = vi.fn(async (_body: unknown, _hooks: ChainSimulateHooks) => FINAL);
+      mount(
+        makeAdapter({
+          simulateChain: simulateChain as unknown as KhronotonAdapter["simulateChain"],
+          simulateChainStream: simulateChainStream as unknown as KhronotonAdapter["simulateChainStream"],
+        }),
+      );
+
+      fireEvent.click(screen.getByRole("button", { name: "Simulate chain" }));
+      await waitFor(() => expect(simulateChainStream).toHaveBeenCalledTimes(1), ASYNC_TIMEOUT);
+
+      expect(simulateChain).not.toHaveBeenCalled();
+    },
+    TEST_TIMEOUT,
+  );
+
+  it(
+    "falls back to the one-shot simulateChain when the adapter has no simulateChainStream — no regression for an adapter that never implements it",
+    async () => {
+      const simulateChain = vi.fn(async () => FINAL);
+      mount(makeAdapter({ simulateChain: simulateChain as unknown as KhronotonAdapter["simulateChain"] }));
+
+      fireEvent.click(screen.getByRole("button", { name: "Simulate chain" }));
+      await waitFor(() => expect(simulateChain).toHaveBeenCalledTimes(1), ASYNC_TIMEOUT);
+      await waitFor(() => expect(screen.getByText(/Dry run:/)).toBeTruthy(), ASYNC_TIMEOUT);
+    },
+    TEST_TIMEOUT,
+  );
+
+  it(
+    "renders a live 'Simulating step i/total' progress line driven by onStepStart, with the leg counter ONLY appearing once onLeg fires — THE hook that reports progress for a single step fanning out into many legs (the real case: 172 legs) — and clears once the dry run resolves",
+    async () => {
+      let hooks: ChainSimulateHooks | undefined;
+      let resolveStream: ((view: ChainSimulateView) => void) | undefined;
+      const simulateChainStream = vi.fn((_body: unknown, h: ChainSimulateHooks) => {
+        hooks = h;
+        return new Promise<ChainSimulateView>((resolve) => {
+          resolveStream = resolve;
+        });
+      });
+      mount(
+        makeAdapter({
+          simulateChainStream: simulateChainStream as unknown as KhronotonAdapter["simulateChainStream"],
+        }),
+      );
+
+      fireEvent.click(screen.getByRole("button", { name: "Simulate chain" }));
+      await waitFor(() => expect(hooks).toBeDefined(), ASYNC_TIMEOUT);
+
+      act(() => hooks!.onStart?.({ stepTotal: 1, hasSingleTx: false }));
+      act(() => hooks!.onStepStart?.({ stepIndex: 0, stepTotal: 1, mode: "planner" }));
+
+      // Step-only progress: no leg counter yet.
+      expect(screen.getByText(/Simulating step 1\/1/)).toBeTruthy();
+      expect(screen.queryByText(/leg \d/)).toBeNull();
+
+      act(() => hooks!.onLeg?.({ stepIndex: 0, legDone: 1, legTotal: 172 }));
+      expect(screen.getByText(/Simulating step 1\/1/)).toBeTruthy();
+      expect(screen.getByText(/leg 1\/172/)).toBeTruthy();
+
+      act(() => hooks!.onLeg?.({ stepIndex: 0, legDone: 172, legTotal: 172 }));
+      expect(screen.getByText(/leg 172\/172/)).toBeTruthy();
+
+      act(() => resolveStream!(FINAL));
+      await waitFor(() => expect(screen.getByText(/Dry run:/)).toBeTruthy(), ASYNC_TIMEOUT);
+
+      // The progress line is gone once the dry run has fully resolved — only
+      // the final summary (rendered from the resolved view) remains.
+      expect(screen.queryByText(/Simulating step/)).toBeNull();
+    },
+    TEST_TIMEOUT,
+  );
+
+  it(
+    "step cards fill in incrementally as onStep fires, reusing the same card rendering the final summary uses — not waiting for the whole stream to resolve",
+    async () => {
+      let hooks: ChainSimulateHooks | undefined;
+      let resolveStream: ((view: ChainSimulateView) => void) | undefined;
+      const simulateChainStream = vi.fn((_body: unknown, h: ChainSimulateHooks) => {
+        hooks = h;
+        return new Promise<ChainSimulateView>((resolve) => {
+          resolveStream = resolve;
+        });
+      });
+      mount(
+        makeAdapter({
+          simulateChainStream: simulateChainStream as unknown as KhronotonAdapter["simulateChainStream"],
+        }),
+      );
+
+      fireEvent.click(screen.getByRole("button", { name: "Simulate chain" }));
+      await waitFor(() => expect(hooks).toBeDefined(), ASYNC_TIMEOUT);
+
+      act(() => hooks!.onStart?.({ stepTotal: 2, hasSingleTx: false }));
+      act(() => hooks!.onStepStart?.({ stepIndex: 0, stepTotal: 2, mode: "single" }));
+      act(() =>
+        hooks!.onStep?.(
+          { stepIndex: 0, mode: "single", ok: true, gasUsed: 10 },
+          { stepIndex: 0, stepTotal: 2 },
+        ),
+      );
+
+      // Step 0's card is already on screen, before step 1 has even started
+      // and long before the stream itself resolves.
+      expect(screen.getByText("Step 1 · single")).toBeTruthy();
+      expect(screen.queryByText("Step 2 · single")).toBeNull();
+
+      act(() => hooks!.onStepStart?.({ stepIndex: 1, stepTotal: 2, mode: "single" }));
+      act(() =>
+        hooks!.onStep?.(
+          { stepIndex: 1, mode: "single", ok: true, gasUsed: 20 },
+          { stepIndex: 1, stepTotal: 2 },
+        ),
+      );
+
+      expect(screen.getByText("Step 2 · single")).toBeTruthy();
+
+      act(() =>
+        resolveStream!({
+          ok: true,
+          steps: [
+            { stepIndex: 0, mode: "single", ok: true, gasUsed: 10 },
+            { stepIndex: 1, mode: "single", ok: true, gasUsed: 20 },
+          ],
+        }),
+      );
+      await waitFor(() => expect(screen.getByText(/Dry run:/)).toBeTruthy(), ASYNC_TIMEOUT);
+      expect(screen.getByText(/2\/2 steps ok/)).toBeTruthy();
+    },
+    TEST_TIMEOUT,
+  );
+
+  it("a throwing/misbehaving hook never breaks the dry run — the UI only passes hooks through, the package's own best-effort wrapping is the real guarantee, but the UI side must not add a second point of failure either", async () => {
+    const simulateChainStream = vi.fn(async (_body: unknown, hooks: ChainSimulateHooks) => {
+      // Call every hook synchronously before resolving, same as a real
+      // (non-throwing) implementation would during a fast simulate.
+      hooks.onStart?.({ stepTotal: 1, hasSingleTx: false });
+      hooks.onStepStart?.({ stepIndex: 0, stepTotal: 1, mode: "single" });
+      hooks.onStep?.({ stepIndex: 0, mode: "single", ok: true }, { stepIndex: 0, stepTotal: 1 });
+      return { ok: true, steps: [{ stepIndex: 0, mode: "single" as const, ok: true }] };
+    });
+    mount(
+      makeAdapter({
+        simulateChainStream: simulateChainStream as unknown as KhronotonAdapter["simulateChainStream"],
+      }),
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "Simulate chain" }));
+    await waitFor(() => expect(screen.getByText(/Dry run:/)).toBeTruthy(), ASYNC_TIMEOUT);
+    expect(screen.getByText(/1\/1 steps ok/)).toBeTruthy();
+  });
+
+  it(
+    "a streaming simulate that REJECTS after some hooks already fired does NOT leave the now-always-visible Result pane showing stale partial data styled as a complete result — regression for a real gap: the old 'only reveal the pane on success' behavior meant a failure before this fix always left sim===null (nothing to show), but revealing the pane up-front for live progress means a failure must now actively clear any partial state too",
+    async () => {
+      let hooks: ChainSimulateHooks | undefined;
+      let rejectStream: ((err: Error) => void) | undefined;
+      const simulateChainStream = vi.fn((_body: unknown, h: ChainSimulateHooks) => {
+        hooks = h;
+        return new Promise<ChainSimulateView>((_resolve, reject) => {
+          rejectStream = reject;
+        });
+      });
+      const alertSpy = vi.spyOn(window, "alert").mockImplementation(() => {});
+      mount(
+        makeAdapter({
+          simulateChainStream: simulateChainStream as unknown as KhronotonAdapter["simulateChainStream"],
+        }),
+      );
+
+      fireEvent.click(screen.getByRole("button", { name: "Simulate chain" }));
+      await waitFor(() => expect(hooks).toBeDefined(), ASYNC_TIMEOUT);
+
+      // A real 10-step chain, but the stream dies after only 3 steps ever
+      // reported in — the exact shape that would otherwise render a
+      // misleadingly "complete-looking" 3/3 (not 3/10) summary.
+      act(() => hooks!.onStart?.({ stepTotal: 10, hasSingleTx: false }));
+      for (let i = 0; i < 3; i++) {
+        act(() => hooks!.onStepStart?.({ stepIndex: i, stepTotal: 10, mode: "single" }));
+        act(() => hooks!.onStep?.({ stepIndex: i, mode: "single", ok: true }, { stepIndex: i, stepTotal: 10 }));
+      }
+      expect(screen.getByText(/Dry run:/)).toBeTruthy(); // partial data is genuinely on screen mid-stream
+
+      act(() => rejectStream!(new Error("transport dropped mid-stream")));
+      await waitFor(() => expect(alertSpy).toHaveBeenCalled(), ASYNC_TIMEOUT);
+
+      // The misleading partial summary must be gone — never left looking
+      // like a genuine (if small) complete result.
+      expect(screen.queryByText(/Dry run:/)).toBeNull();
+      expect(screen.queryByText(/steps ok/)).toBeNull();
+
+      alertSpy.mockRestore();
+    },
+    TEST_TIMEOUT,
+  );
 });

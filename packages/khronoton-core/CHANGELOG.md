@@ -4,6 +4,61 @@ All notable changes to `@ancientpantheon/khronoton-core`.
 
 The engine's pre-extraction history lives in the AncientHoldings hub, whose inline scheduler ("Cronoton") this package extracts and generalises.
 
+## 0.30.0 — 2026-12-05
+
+**MINOR — streaming progress for the whole-chain dry run. Real case: a single planner step fanning out to 172 legs, each a signed `/local` round trip — per-STEP progress alone is not enough; per-LEG progress within a step is the real win.**
+
+**Problem:** `simulateChainBody`/the packaged `ChainedBuilder` "Dry run" panel
+ran server-side and returned one JSON blob at the end — for a big cronoton
+the operator stared at a frozen screen for hundreds of node calls.
+
+**Added, purely additive — the final result is byte-identical whether this
+is used or not:**
+
+- `src/server/chain-simulate.ts`: `simulateChainBody(input, ctx, hooks?)`
+  gains an optional 3rd `SimulateChainHooks` argument — `onStart` once up
+  front, `onSingleTx` once after the single-tx-first probe, `onStepStart`
+  before each step, `onStep` right after each step's outcome is finalized,
+  and `onLeg` once per planned leg of a fanning-out planner step (the one
+  that actually unfreezes a 172-leg step). Every hook call is wrapped in a
+  new `safeHook` helper (swallow-on-throw) so a misbehaving consumer can
+  never break the walk it's only observing.
+- `src/handlers/chain.ts`: a wire-shaped `ChainSimulateHooks` mirror
+  (re-exported from `/handlers`), confirmed field-for-field identical to
+  the server-native type.
+- `src/provider/adapter.ts`: `KhronotonAdapter` gains an OPTIONAL
+  `simulateChainStream?(body, hooks, opts?): Promise<ChainSimulateView>` —
+  same final result as the pre-existing `simulateChain?`, not required, no
+  reference adapter implements it (same posture as `commitChain?`); the
+  TRANSPORT (chunked NDJSON, SSE, …) is entirely the host's concern.
+- `src/ui/chained/ChainedBuilder.tsx`: `handleSimulate` prefers
+  `simulateChainStream` when the injected adapter provides it, rendering a
+  live "Simulating step i/total · leg d/t" progress line and filling step
+  cards in incrementally (reusing the existing `SimPanel` component — no
+  new rendering path), falling back to the one-shot `simulateChain`
+  unchanged otherwise. The Result pane now becomes visible the moment
+  Simulate is clicked, not only once it resolves, so a long stream's
+  progress stays on screen for its whole duration.
+
+**One real finding caught and fixed before shipping:** making the Result
+pane visible up front meant a streaming run that populated partial results
+via a few hooks and then ultimately REJECTED (e.g. a transport drop
+mid-stream) left the pane showing that partial data styled identically to a
+genuine complete result — worse than the old behavior, where a failure
+always left nothing on screen. Fixed: the failure path now always resets the
+displayed result to empty before alerting, with a dedicated regression test
+proving a mid-stream rejection never leaves a misleading partial summary on
+screen.
+
+Reviewed via nectar (proportionate to a feature spanning server hooks, a
+wire-type mirror, and UI wiring): confirmed every hook call site is
+genuinely swallow-on-throw, confirmed the new hook's only non-null assertion
+is safe on every reachable path, confirmed the hook plumbing is a pure side
+effect with zero influence on the walk's existing outcome computation,
+confirmed the wire/server type mirrors have zero field drift, and confirmed
+the one real finding above — fixed, with its own confirmed-red-then-green
+regression test. **1690 specs pass.**
+
 ## 0.29.0 — 2026-12-04
 
 **MINOR — `ouronet.aqp-evict` scale-awareness: a decoupled, generous plan-read ceiling plus fan-out TTL sized to total batch mining time. Includes a critical finding: the handoff's proposed "cursor loop over `URHC_BuildEvictSlicePlan`" is not achievable from this package — the contract has no such primitive.**
