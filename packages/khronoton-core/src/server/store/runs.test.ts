@@ -31,6 +31,7 @@ import {
   listInFlightRuns,
   listRunLegs,
   listRunsForCronoton,
+  listStrandedSubmittedLegs,
   markLegConfirmed,
   markLegFailed,
   markLegSubmitted,
@@ -370,6 +371,42 @@ describe("listRunLegs — ordering", () => {
       [1, 0],
       [1, 1],
     ]);
+  });
+});
+
+describe("listStrandedSubmittedLegs — the cross-run read backing the reconciliation sweep", () => {
+  it("returns every `submitted` leg with a request key, across ALL runs, REGARDLESS of that run's own status (including a terminal one)", () => {
+    const succeededRunId = createRun({ codexCronotonId: "cc-1", stepCount: 1 }, { db });
+    db.prepare(`UPDATE codex_cronoton_runs SET status = 'succeeded' WHERE id = ?`).run(succeededRunId);
+    const strandedLegId = insertRunLeg(
+      { runId: succeededRunId, stepIndex: 0, legIndex: 0, definitionJson: "{}" },
+      { db },
+    );
+    markLegSubmitted(strandedLegId, { requestKey: "RK-STRANDED", chainId: "0" }, { db });
+
+    seedCronoton("cc-2");
+    const advancingRunId = createRun({ codexCronotonId: "cc-2", stepCount: 1 }, { db });
+    const pendingLegId = insertRunLeg(
+      { runId: advancingRunId, stepIndex: 0, legIndex: 0, definitionJson: "{}" },
+      { db },
+    );
+    // Still `pending` — no request key yet, must NOT be returned.
+    void pendingLegId;
+    const confirmedLegId = insertRunLeg(
+      { runId: advancingRunId, stepIndex: 0, legIndex: 1, definitionJson: "{}" },
+      { db },
+    );
+    markLegSubmitted(confirmedLegId, { requestKey: "RK-DONE", chainId: "0" }, { db });
+    markLegConfirmed(confirmedLegId, { db });
+
+    const rows = listStrandedSubmittedLegs({ db });
+
+    expect(rows.map((r) => r.id)).toEqual([strandedLegId]);
+    expect(rows[0].request_key).toBe("RK-STRANDED");
+  });
+
+  it("returns an empty array when no submitted-with-a-request-key leg exists anywhere", () => {
+    expect(listStrandedSubmittedLegs({ db })).toEqual([]);
   });
 });
 

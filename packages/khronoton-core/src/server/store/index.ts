@@ -125,6 +125,7 @@ export {
   createRun,
   getRun,
   listRunLegs,
+  listStrandedSubmittedLegs,
   listRunsForCronoton,
   insertRunLeg,
   claimLegForSubmit,

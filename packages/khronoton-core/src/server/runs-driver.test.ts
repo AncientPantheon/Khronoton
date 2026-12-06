@@ -25,6 +25,7 @@ import {
   insertRunLeg,
   listRunLegs,
   markLegSubmitted,
+  markLegConfirmed,
   advanceRunStep,
   bumpRunAttempt,
 } from "./store/runs.js";
@@ -36,7 +37,12 @@ import * as runAdvanceModule from "./pure/run-advance.js";
 import { RUN_STEP_DEADLINE_MS } from "./seams.js";
 import type { ChainClient, ChainRuntime, KeyResolver, OnAudit } from "./seams.js";
 
-import { advanceInFlightRunsOnce, driveRunOnce, PlannerNotRegisteredError } from "./runs-driver.js";
+import {
+  advanceInFlightRunsOnce,
+  driveRunOnce,
+  reconcileStrandedLegs,
+  PlannerNotRegisteredError,
+} from "./runs-driver.js";
 import type { RunsDriverCtx } from "./runs-driver.js";
 import { getStepPlanner, registerStepPlanner } from "./planners/registry.js";
 // Importing `evictPlanner` (rather than only `./planners/registry.js`)
@@ -1612,3 +1618,473 @@ describe("driveRunOnce — step-to-step yield carry (docs/work/khronoton-step-yi
     expect(getRun(concurrentRunId, { db })!.attempt).toBe(1);
   });
 });
+
+describe(
+  "driveRunOnce — a zero-new-legs re-plan must NOT strand the step's own still-open legs (regression: a parallel planner step's barrier used to be bypassed entirely on this path, advancing/succeeding a run while a leg that had ALREADY LANDED on-chain — or never even got a chance to submit — was left stuck non-terminal forever)",
+  () => {
+    /** A planner-mode step whose real registered function the test controls per-call via `impl`. */
+    function insertControlledPlannerStep(impl: () => Promise<{ legs: unknown[] }>): void {
+      registerStepPlanner("rd-test-zero-legs-strand", impl as never);
+      insertStep(
+        { codexCronotonId: "cc-1", stepIndex: 0, mode: "planner", plannerName: "rd-test-zero-legs-strand" },
+        { db },
+      );
+    }
+
+    /** Forces advanceRun's NEXT call to return `replan-step`, then restores the real implementation — isolates THIS branch without needing to actually drive a full deadline-exceeded flow. */
+    function forceOneReplanStep(): void {
+      const real = runAdvanceModule.advanceRun;
+      vi.spyOn(runAdvanceModule, "advanceRun").mockImplementationOnce(() => [
+        { kind: "replan-step", reason: "test: forced" },
+      ]);
+      void real; // keep a reference alive for clarity; subsequent calls fall through to the real fn automatically (mockImplementationOnce)
+    }
+
+    it("defers (does not advance) when a submitted leg hasn't confirmed yet, but ADVANCES in the same call once polling confirms it landed", async () => {
+      insertControlledPlannerStep(async () => ({ legs: [] }));
+      const runId = createRun({ codexCronotonId: "cc-1", stepCount: 1 }, { db });
+      insertRunLeg(
+        { runId, stepIndex: 0, legIndex: 0, definitionJson: JSON.stringify(makePlannedLeg("(a)")) },
+        { db },
+      );
+      insertRunLeg(
+        { runId, stepIndex: 0, legIndex: 1, definitionJson: JSON.stringify(makePlannedLeg("(b)")) },
+        { db },
+      );
+      const legs0 = listRunLegs(runId, { db });
+      markLegSubmitted(legs0[0].id, { requestKey: "RK-A", chainId: "0" }, { db });
+      markLegConfirmed(legs0[0].id, { db });
+      markLegSubmitted(legs0[1].id, { requestKey: "RK-B", chainId: "0" }, { db });
+      // leg 1 stays `submitted` — mined on-chain already, per the real bug
+      // report, just never polled/recorded yet.
+
+      pollRequestKeys.mockResolvedValue({ "RK-B": { result: { status: "success", data: "ok" } } });
+      currentClient = { dirtyRead, submit, listen, pollRequestKeys };
+      forceOneReplanStep();
+
+      await driveRunOnce(runId, NOW, makeCtx());
+
+      const final = listRunLegs(runId, { db });
+      expect(final.find((l) => l.leg_index === 1)!.status).toBe("confirmed");
+      expect(getRun(runId, { db })!.status).toBe("succeeded");
+    });
+
+    it("makes NO progress and does NOT advance when the submitted leg is genuinely still pending on-chain (absent from the poll response) — the run stays open, never silently marked succeeded", async () => {
+      insertControlledPlannerStep(async () => ({ legs: [] }));
+      const runId = createRun({ codexCronotonId: "cc-1", stepCount: 1 }, { db });
+      insertRunLeg(
+        { runId, stepIndex: 0, legIndex: 0, definitionJson: JSON.stringify(makePlannedLeg("(a)")) },
+        { db },
+      );
+      const legs0 = listRunLegs(runId, { db });
+      markLegSubmitted(legs0[0].id, { requestKey: "RK-A", chainId: "0" }, { db });
+
+      pollRequestKeys.mockResolvedValue({}); // nothing landed — absent key means still pending
+      currentClient = { dirtyRead, submit, listen, pollRequestKeys };
+      forceOneReplanStep();
+
+      await driveRunOnce(runId, NOW, makeCtx());
+
+      expect(listRunLegs(runId, { db })[0].status).toBe("submitted");
+      const run = getRun(runId, { db })!;
+      expect(run.status).not.toBe("succeeded");
+      expect(run.step_index).toBe(0);
+    });
+
+    it("gives a `pending` leg (never got a chance to submit, since the deadline-exceeded path reaches this branch BEFORE advanceRun's own submit-leg dispatch) its own submit attempt instead of silently advancing past it", async () => {
+      insertControlledPlannerStep(async () => ({ legs: [] }));
+      const runId = createRun({ codexCronotonId: "cc-1", stepCount: 1 }, { db });
+      insertRunLeg(
+        { runId, stepIndex: 0, legIndex: 0, definitionJson: JSON.stringify(makePlannedLeg("(a)")) },
+        { db },
+      );
+      // leg 0 stays `pending` — never submitted.
+
+      submit.mockResolvedValueOnce({ requestKey: "RK-NEW" });
+      forceOneReplanStep();
+
+      await driveRunOnce(runId, NOW, makeCtx());
+
+      const leg = listRunLegs(runId, { db })[0];
+      expect(leg.status).toBe("submitted");
+      expect(leg.request_key).toBe("RK-NEW");
+      // Submitted, not yet confirmed — the run must not have advanced.
+      expect(getRun(runId, { db })!.status).not.toBe("succeeded");
+    });
+
+    it("fails the run outright — never defers forever — when a submitted leg's own ttl has elapsed since it was submitted and it still never appears in the poll response (mathematically can never land; Chainweb itself would reject an expired command)", async () => {
+      insertControlledPlannerStep(async () => ({ legs: [] }));
+      const runId = createRun({ codexCronotonId: "cc-1", stepCount: 1 }, { db });
+      insertRunLeg(
+        {
+          runId,
+          stepIndex: 0,
+          legIndex: 0,
+          // ttl: 600s (10 minutes) — same shape `makePlannedLeg` uses.
+          definitionJson: JSON.stringify(makePlannedLeg("(a)")),
+        },
+        { db },
+      );
+      const legs0 = listRunLegs(runId, { db });
+      markLegSubmitted(legs0[0].id, { requestKey: "RK-LOST", chainId: "0" }, { db });
+      // Backdate submitted_at well past the leg's own 600s ttl — the ONLY
+      // way to control this precisely; `markLegSubmitted` stamps the real
+      // wall clock, not the test's fixed `NOW`.
+      db.prepare(`UPDATE codex_cronoton_run_legs SET submitted_at = ? WHERE id = ?`).run(
+        new Date(NOW.getTime() - 2 * 60 * 60 * 1000).toISOString(), // 2h ago, vs. a 600s ttl
+        legs0[0].id,
+      );
+
+      pollRequestKeys.mockResolvedValue({}); // never appears — truly lost, not just slow
+      currentClient = { dirtyRead, submit, listen, pollRequestKeys };
+      forceOneReplanStep();
+
+      await driveRunOnce(runId, NOW, makeCtx());
+
+      expect(getRun(runId, { db })!.status).toBe("failed");
+      // The leg itself is left exactly as observed (still `submitted`) —
+      // this fails the RUN, it does not fabricate a leg-level verdict the
+      // chain never actually gave.
+      expect(listRunLegs(runId, { db })[0].status).toBe("submitted");
+    });
+
+    it("still advances normally when the planner returns zero legs and the step genuinely has no legs at all yet — unchanged 'nothing owed from the start' behavior", async () => {
+      insertControlledPlannerStep(async () => ({ legs: [] }));
+      const runId = createRun({ codexCronotonId: "cc-1", stepCount: 1 }, { db });
+      forceOneReplanStep();
+
+      await driveRunOnce(runId, NOW, makeCtx());
+
+      expect(getRun(runId, { db })!.status).toBe("succeeded");
+      expect(listRunLegs(runId, { db })).toHaveLength(0);
+    });
+
+    it("REGRESSION GUARD against reintroducing an unconditional `return true`: against a REAL (not mocked) deadline-exceeded replanOrFail path, with a planner that keeps returning zero legs, the planner is invoked a BOUNDED number of times within one driveRunOnce call rather than spun forever", async () => {
+      let plannerCallCount = 0;
+      insertControlledPlannerStep(async () => {
+        plannerCallCount += 1;
+        if (plannerCallCount > 20) {
+          // Fail fast rather than relying on vitest's own test timeout to
+          // catch a reintroduced infinite loop — this IS the regression
+          // this test exists to catch, made to fail loudly and quickly.
+          throw new Error(
+            "runaway loop: handleReplanStepInner's zero-legs branch is not reporting real progress",
+          );
+        }
+        return { legs: [] };
+      });
+      const runId = createRun({ codexCronotonId: "cc-1", stepCount: 1 }, { db });
+      insertRunLeg(
+        { runId, stepIndex: 0, legIndex: 0, definitionJson: JSON.stringify(makePlannedLeg("(a)")) },
+        { db },
+      );
+      const legs0 = listRunLegs(runId, { db });
+      markLegSubmitted(legs0[0].id, { requestKey: "RK-STILL-INFLIGHT", chainId: "0" }, { db });
+      // A REAL deadline-exceeded replanOrFail (pure/run-advance.ts step 4),
+      // not the `forceOneReplanStep` mock the other tests in this block
+      // use — this test exercises the actual production trigger path the
+      // original incident report describes, end to end.
+      db.prepare(`UPDATE codex_cronoton_runs SET deadline_at = ? WHERE id = ?`).run(
+        new Date(NOW.getTime() - 60_000).toISOString(),
+        runId,
+      );
+
+      pollRequestKeys.mockResolvedValue({}); // never appears — genuinely still pending, well within its own ttl
+      currentClient = { dirtyRead, submit, listen, pollRequestKeys };
+
+      await driveRunOnce(runId, NOW, makeCtx());
+
+      // Zero new legs + a still-open, non-unrecoverable leg means
+      // `handleReplanStepInner` makes no real progress this pass, so
+      // `progressed` is correctly `false` and `driveRunOnce`'s own outer
+      // loop stops after this SINGLE pass — not the runaway >20 calls the
+      // counter above exists to catch, which an unconditional `return true`
+      // in the zero-legs branch would have triggered.
+      expect(plannerCallCount).toBe(1);
+      const run = getRun(runId, { db })!;
+      expect(run.status).not.toBe("succeeded");
+      expect(run.status).not.toBe("failed");
+    });
+
+    it("does NOT fail the run when only SOME of the step's still-open legs are past their own ttl — a merely-slow sibling must not be punished for an unrelated leg's genuinely-lost tx", async () => {
+      insertControlledPlannerStep(async () => ({ legs: [] }));
+      const runId = createRun({ codexCronotonId: "cc-1", stepCount: 1 }, { db });
+      insertRunLeg(
+        { runId, stepIndex: 0, legIndex: 0, definitionJson: JSON.stringify(makePlannedLeg("(a)")) },
+        { db },
+      );
+      insertRunLeg(
+        { runId, stepIndex: 0, legIndex: 1, definitionJson: JSON.stringify(makePlannedLeg("(b)")) },
+        { db },
+      );
+      const legs0 = listRunLegs(runId, { db });
+      markLegSubmitted(legs0[0].id, { requestKey: "RK-LOST", chainId: "0" }, { db });
+      markLegSubmitted(legs0[1].id, { requestKey: "RK-FRESH", chainId: "0" }, { db });
+      // leg 0: backdated well past its own 600s ttl — genuinely lost.
+      db.prepare(`UPDATE codex_cronoton_run_legs SET submitted_at = ? WHERE id = ?`).run(
+        new Date(NOW.getTime() - 2 * 60 * 60 * 1000).toISOString(),
+        legs0[0].id,
+      );
+      // leg 1: submitted_at stays at the real "just now" wall-clock stamp
+      // `markLegSubmitted` itself applied — comfortably inside its own ttl.
+
+      pollRequestKeys.mockResolvedValue({}); // neither appears yet
+      currentClient = { dirtyRead, submit, listen, pollRequestKeys };
+      forceOneReplanStep();
+
+      await driveRunOnce(runId, NOW, makeCtx());
+
+      const run = getRun(runId, { db })!;
+      expect(run.status).not.toBe("failed");
+      expect(run.status).not.toBe("succeeded");
+      const final = listRunLegs(runId, { db });
+      expect(final.find((l) => l.leg_index === 0)!.status).toBe("submitted");
+      expect(final.find((l) => l.leg_index === 1)!.status).toBe("submitted");
+    });
+
+    it("does NOT give a fresh submit attempt to an OLDER generation's orphaned `pending` leg (left behind when a sibling leg's failure triggered a genuine re-plan before this leg ever got a chance to submit) — only polls it and blocks the barrier, never fires a possibly-redundant new transaction for work the CURRENT generation's planner may have already covered", async () => {
+      let submitCalls = 0;
+      insertControlledPlannerStep(async () => ({ legs: [] }));
+      const runId = createRun({ codexCronotonId: "cc-1", stepCount: 1 }, { db });
+      // Generation 0: one leg that never got submitted at all (orphaned),
+      // sitting at `attempt: 0` forever once the run moves to `attempt: 1`.
+      insertRunLeg(
+        {
+          runId,
+          stepIndex: 0,
+          legIndex: 0,
+          definitionJson: JSON.stringify(makePlannedLeg("(orphan)")),
+          attempt: 0,
+        },
+        { db },
+      );
+      bumpRunAttempt(runId, { db }); // run.attempt is now 1 — generation 0 is superseded
+      // Generation 1: the CURRENT generation's own leg, already confirmed —
+      // its own barrier is cleared on its own.
+      insertRunLeg(
+        {
+          runId,
+          stepIndex: 0,
+          legIndex: 1,
+          definitionJson: JSON.stringify(makePlannedLeg("(current)")),
+          attempt: 1,
+        },
+        { db },
+      );
+      const legs0 = listRunLegs(runId, { db });
+      const currentLeg = legs0.find((l) => l.leg_index === 1)!;
+      markLegSubmitted(currentLeg.id, { requestKey: "RK-CURRENT", chainId: "0" }, { db });
+      markLegConfirmed(currentLeg.id, { db });
+
+      submit.mockImplementation(async () => {
+        submitCalls += 1;
+        return { requestKey: `RK-NEW-${submitCalls}` };
+      });
+      pollRequestKeys.mockResolvedValue({}); // the orphan never appears in /poll either (it was never even submitted)
+      currentClient = { dirtyRead, submit, listen, pollRequestKeys };
+      forceOneReplanStep();
+
+      await driveRunOnce(runId, NOW, makeCtx());
+
+      // The orphan was never given a submit attempt — no new transaction
+      // fired for it.
+      expect(submitCalls).toBe(0);
+      const orphan = listRunLegs(runId, { db }).find((l) => l.leg_index === 0)!;
+      expect(orphan.status).toBe("pending");
+      // The run is held open (never silently advanced/succeeded past the
+      // orphan) — the SAME "7 pending legs stranded" shape the original
+      // incident report described, now surfaced as an open run rather than
+      // a silently-succeeded one with a leg nobody will ever look at again.
+      const run = getRun(runId, { db })!;
+      expect(run.status).not.toBe("succeeded");
+      expect(run.status).not.toBe("failed");
+
+      // A review finding traced a DEEPER variant of this exact bug: once
+      // `forceOneReplanStep`'s one-shot mock is spent, a SECOND, perfectly
+      // ordinary `driveRunOnce` call (e.g. the next scheduler tick) would
+      // reach the REAL `advanceRun`, whose own step-3 barrier check only
+      // sees the CURRENT generation (already fully confirmed) and would
+      // dispatch "advance-step" DIRECTLY — bypassing
+      // `handleReplanStepInner`'s zero-legs branch entirely. Confirms the
+      // fix to `executeAction`'s own "advance-step" case (the SAME
+      // cross-generation barrier re-check) closes that door too.
+      await driveRunOnce(runId, NOW, makeCtx());
+      const second = getRun(runId, { db })!;
+      expect(second.status).not.toBe("succeeded");
+      expect(second.status).not.toBe("failed");
+      expect(listRunLegs(runId, { db }).find((l) => l.leg_index === 0)!.status).toBe("pending");
+    });
+  },
+);
+
+describe(
+  "executeAction's \"advance-step\" case — a DEEPER variant of the zero-legs stranding bug: advanceRun's own step-3 barrier (current generation only) must not advance a run past an OLDER generation's orphaned leg, reached WITHOUT ever going through handleReplanStepInner",
+  () => {
+    it("does NOT advance (and does not re-submit) when the CURRENT generation is fully confirmed but an OLDER generation left behind an orphaned `pending` leg — exercised via the REAL advanceRun, no forced mock", async () => {
+      registerStepPlanner("rd-test-advance-step-barrier", async () => ({ legs: [] }));
+      insertStep(
+        { codexCronotonId: "cc-1", stepIndex: 0, mode: "planner", plannerName: "rd-test-advance-step-barrier" },
+        { db },
+      );
+      const runId = createRun({ codexCronotonId: "cc-1", stepCount: 1 }, { db });
+      // Generation 0: one leg that never got submitted at all (orphaned).
+      insertRunLeg(
+        {
+          runId,
+          stepIndex: 0,
+          legIndex: 0,
+          definitionJson: JSON.stringify(makePlannedLeg("(orphan)")),
+          attempt: 0,
+        },
+        { db },
+      );
+      bumpRunAttempt(runId, { db }); // run.attempt is now 1 — generation 0 is superseded
+      // Generation 1: the CURRENT generation's own leg, already confirmed —
+      // advanceRun's own step-3 barrier (attempt-filtered) sees ONLY this
+      // leg and would, uncorrected, dispatch "advance-step" directly.
+      insertRunLeg(
+        {
+          runId,
+          stepIndex: 0,
+          legIndex: 1,
+          definitionJson: JSON.stringify(makePlannedLeg("(current)")),
+          attempt: 1,
+        },
+        { db },
+      );
+      const legs0 = listRunLegs(runId, { db });
+      const currentLeg = legs0.find((l) => l.leg_index === 1)!;
+      markLegSubmitted(currentLeg.id, { requestKey: "RK-CURRENT", chainId: "0" }, { db });
+      markLegConfirmed(currentLeg.id, { db });
+
+      let submitCalls = 0;
+      submit.mockImplementation(async () => {
+        submitCalls += 1;
+        return { requestKey: `RK-NEW-${submitCalls}` };
+      });
+      pollRequestKeys.mockResolvedValue({}); // the orphan was never submitted — nothing to poll for it
+      currentClient = { dirtyRead, submit, listen, pollRequestKeys };
+
+      // No `forceOneReplanStep` here — the REAL, unmocked `advanceRun` runs
+      // against `run.attempt === 1`'s own fully-confirmed generation,
+      // which is exactly the condition that makes its pure step-3 barrier
+      // check fire "advance-step" directly.
+      await driveRunOnce(runId, NOW, makeCtx());
+
+      expect(submitCalls).toBe(0); // the orphan never gets a fresh submit attempt
+      const run = getRun(runId, { db })!;
+      expect(run.status).not.toBe("succeeded");
+      expect(run.status).not.toBe("failed");
+      expect(listRunLegs(runId, { db }).find((l) => l.leg_index === 0)!.status).toBe("pending");
+    });
+
+    it("still advances normally (unchanged behavior) when the step has only ONE generation and it is fully confirmed", async () => {
+      insertSingleStep("cc-1", 0);
+      const runId = createRun({ codexCronotonId: "cc-1", stepCount: 1 }, { db });
+      const legId = insertRunLeg(
+        { runId, stepIndex: 0, legIndex: 0, definitionJson: JSON.stringify(makePlannedLeg("(a)")) },
+        { db },
+      );
+      markLegSubmitted(legId, { requestKey: "RK-1", chainId: "0" }, { db });
+      markLegConfirmed(legId, { db });
+
+      await driveRunOnce(runId, NOW, makeCtx());
+
+      expect(getRun(runId, { db })!.status).toBe("succeeded");
+    });
+  },
+);
+
+describe(
+  "reconcileStrandedLegs — the RECOMMENDED COMPANION sweep: heals data already stranded BEFORE the zero-new-legs fix shipped, or by any other cause",
+  () => {
+    it("confirms a stranded leg under an ALREADY-TERMINAL (succeeded) run, from a real /poll success — exactly the hand-healing the handoff's own report describes", async () => {
+      insertSingleStep("cc-1", 0);
+      const runId = createRun({ codexCronotonId: "cc-1", stepCount: 1 }, { db });
+      const legId = insertRunLeg(
+        { runId, stepIndex: 0, legIndex: 0, definitionJson: JSON.stringify(makePlannedLeg("(a)")) },
+        { db },
+      );
+      markLegSubmitted(legId, { requestKey: "RK-STRANDED", chainId: "0" }, { db });
+      // The run is already terminal — `advanceInFlightRunsOnce`'s own
+      // `listInFlightRuns` would never touch this again; the sweep is the
+      // ONLY thing that can still heal it.
+      db.prepare(`UPDATE codex_cronoton_runs SET status = 'succeeded' WHERE id = ?`).run(runId);
+
+      pollRequestKeys.mockResolvedValue({ "RK-STRANDED": { result: { status: "success", data: "ok" } } });
+      currentClient = { dirtyRead, submit, listen, pollRequestKeys };
+
+      const result = await reconcileStrandedLegs(makeCtx());
+
+      expect(result).toEqual({ confirmed: 1, failed: 0 });
+      expect(listRunLegs(runId, { db })[0].status).toBe("confirmed");
+      expect(getRun(runId, { db })!.status).toBe("succeeded"); // the run's own status is untouched
+    });
+
+    it("marks a stranded leg failed from a real /poll failure result, and leaves a leg absent from the poll response (still genuinely pending) untouched", async () => {
+      insertSingleStep("cc-1", 0);
+      const runId = createRun({ codexCronotonId: "cc-1", stepCount: 1 }, { db });
+      const failedLegId = insertRunLeg(
+        { runId, stepIndex: 0, legIndex: 0, definitionJson: JSON.stringify(makePlannedLeg("(a)")) },
+        { db },
+      );
+      markLegSubmitted(failedLegId, { requestKey: "RK-REVERTED", chainId: "0" }, { db });
+      const stillPendingLegId = insertRunLeg(
+        { runId, stepIndex: 0, legIndex: 1, definitionJson: JSON.stringify(makePlannedLeg("(b)")) },
+        { db },
+      );
+      markLegSubmitted(stillPendingLegId, { requestKey: "RK-STILL-INFLIGHT", chainId: "0" }, { db });
+
+      pollRequestKeys.mockResolvedValue({
+        "RK-REVERTED": { result: { status: "failure", error: { message: "insufficient funds" } } },
+        // "RK-STILL-INFLIGHT" absent — genuinely still pending on-chain.
+      });
+      currentClient = { dirtyRead, submit, listen, pollRequestKeys };
+
+      const result = await reconcileStrandedLegs(makeCtx());
+
+      expect(result).toEqual({ confirmed: 0, failed: 1 });
+      const legs = listRunLegs(runId, { db });
+      expect(legs.find((l) => l.id === failedLegId)!.status).toBe("failed");
+      expect(legs.find((l) => l.id === failedLegId)!.error_message).toBe("insufficient funds");
+      expect(legs.find((l) => l.id === stillPendingLegId)!.status).toBe("submitted");
+    });
+
+    it("groups legs by chain, issuing at most one pollRequestKeys call per distinct chain, and ignores a `pending` leg (no request key) entirely", async () => {
+      insertSingleStep("cc-1", 0);
+      const runId = createRun({ codexCronotonId: "cc-1", stepCount: 1 }, { db });
+      const chain0LegId = insertRunLeg(
+        { runId, stepIndex: 0, legIndex: 0, definitionJson: JSON.stringify(makePlannedLeg("(a)")) },
+        { db },
+      );
+      markLegSubmitted(chain0LegId, { requestKey: "RK-C0", chainId: "0" }, { db });
+      const chain1LegId = insertRunLeg(
+        { runId, stepIndex: 0, legIndex: 1, definitionJson: JSON.stringify(makePlannedLeg("(b)")) },
+        { db },
+      );
+      markLegSubmitted(chain1LegId, { requestKey: "RK-C1", chainId: "1" }, { db });
+      // Never submitted — must never be polled (no request key to poll).
+      insertRunLeg({ runId, stepIndex: 0, legIndex: 2, definitionJson: JSON.stringify(makePlannedLeg("(c)")) }, { db });
+
+      pollRequestKeys.mockResolvedValue({
+        "RK-C0": { result: { status: "success", data: "ok" } },
+        "RK-C1": { result: { status: "success", data: "ok" } },
+      });
+      currentClient = { dirtyRead, submit, listen, pollRequestKeys };
+
+      const result = await reconcileStrandedLegs(makeCtx());
+
+      expect(result).toEqual({ confirmed: 2, failed: 0 });
+      expect(pollRequestKeys).toHaveBeenCalledTimes(2); // one per distinct chain
+      expect(pollRequestKeys).toHaveBeenCalledWith(["RK-C0"], "0");
+      expect(pollRequestKeys).toHaveBeenCalledWith(["RK-C1"], "1");
+    });
+
+    it("is a pure no-op (no poll call, {confirmed:0, failed:0}) when nothing is stranded anywhere", async () => {
+      const result = await reconcileStrandedLegs(makeCtx());
+
+      expect(result).toEqual({ confirmed: 0, failed: 0 });
+      expect(pollRequestKeys).not.toHaveBeenCalled();
+    });
+  },
+);

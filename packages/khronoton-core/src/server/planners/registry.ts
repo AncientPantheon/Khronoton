@@ -51,8 +51,15 @@ export interface PlannedLeg {
 
 /**
  * A step planner: given the step row + the injected seams, decides the legs
- * to build for the step's current pass. An empty array means "nothing to do
- * this pass" — `handleReplanStep` treats that like a cleared barrier.
+ * to build for the step's current pass. An empty array means "nothing MORE
+ * to do this pass" — it does NOT by itself mean the step's barrier is
+ * cleared. `handleReplanStepInner` (`runs-driver.ts`) only advances past a
+ * zero-legs pass once every leg this step has EVER produced has also
+ * reached a terminal status; otherwise it polls/submits the step's own
+ * still-open legs and defers (see
+ * `docs/work/zero-legs-replan-strands-legs/design.md` — a review finding
+ * caught an earlier version treating "planner has no more work" as
+ * equivalent to "cleared barrier" and stranding in-flight legs).
  *
  * A planner may ALSO return `{ legs, yield? }` instead of a bare array, to
  * additionally report a value for `runs-driver.ts` to store into the run's

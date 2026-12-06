@@ -194,6 +194,27 @@ export function listRunLegs(runId: string, dep: DbDep): CodexCronotonRunLegRow[]
 }
 
 /**
+ * Every `submitted` leg that carries a request key, across ALL runs,
+ * REGARDLESS of that run's own status — including a TERMINAL one. Backs
+ * the reconciliation sweep (`runs-driver.ts`'s `reconcileStrandedLegs`):
+ * a leg in this state has genuinely been submitted to the chain, so a
+ * `/poll` against its own request key can resolve it either way
+ * (confirmed/failed) independent of whatever the engine's own run-driving
+ * logic decided to do with the run around it. A `pending` leg (no request
+ * key yet) is never "stranded" in this sense — it never reached the chain
+ * at all, so there is nothing for a chain poll to resolve.
+ */
+export function listStrandedSubmittedLegs(dep: DbDep): CodexCronotonRunLegRow[] {
+  return dep.db
+    .prepare(
+      `SELECT * FROM codex_cronoton_run_legs
+        WHERE status = 'submitted' AND request_key IS NOT NULL
+        ORDER BY submitted_at ASC`,
+    )
+    .all() as CodexCronotonRunLegRow[];
+}
+
+/**
  * Write a leg row in `status='pending'` with no `request_key` — the
  * write-before-submit discipline (design, mirroring `tick.ts`'s
  * claim-before-fire one level down): a leg must exist before its

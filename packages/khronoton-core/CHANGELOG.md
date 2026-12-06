@@ -4,6 +4,75 @@ All notable changes to `@ancientpantheon/khronoton-core`.
 
 The engine's pre-extraction history lives in the AncientHoldings hub, whose inline scheduler ("Cronoton") this package extracts and generalises.
 
+## 0.31.0 — 2026-12-07
+
+**MINOR — two real production stranding bugs closed in the chained-run driver (legs stuck `submitted`/`pending` forever under a run that already reports `succeeded`), plus a new reconciliation sweep to heal data already stranded before this shipped.**
+
+**Incident:** hub-side handoff reported `VaultRewardsEvictor` run `b1575bed` — step 1 =
+164 legs, 0..154 `confirmed`, the last 9 stuck `submitted` forever even though the run
+itself reported `succeeded`. All 9 had genuinely MINED `success` on-chain (verified via
+`/poll`) — the DB confirmation was simply never recorded. Also seen on
+`IgnisDistributor` run `0326f5d9`, and older evictor runs `2fabc3d7`/`516d3465`.
+Globally: 19 `submitted` + 7 `pending` legs stranded under terminal runs.
+
+**Root cause #1 — `handleReplanStepInner`'s zero-new-legs branch.** When a
+`mode:'planner'` step's registered planner returned zero NEW legs this pass (e.g.
+because the step's deadline passed while a batch's tail was still `submitted` —
+already mined, just not yet poll-confirmed — and the planner, re-consulted, correctly
+sees nothing more FOR IT to plan), the branch unconditionally advanced/succeeded the
+run with no check that the step's OWN previously-created legs had all reached a
+terminal status. **Fixed:** the branch now requires BOTH "planner has no more work"
+AND "no leg this step has EVER produced, across every `attempt` generation, is still
+open (`pending`/`submitted`)" before advancing. When not cleared: any current-generation
+`pending` leg gets its own submit attempt (the deadline-exceeded path that reaches this
+branch runs BEFORE `advanceRun`'s own normal submit-leg dispatch), every `submitted` leg
+of any generation gets polled, and the run is failed outright — rather than deferred
+forever — once every leg still open has exceeded its OWN declared transaction `ttl`
+(seconds; Chainweb itself rejects an expired command, so this is a mathematically sound,
+not arbitrary, circuit breaker). A `pending` leg never participates in that circuit
+breaker, matching `handleSubmitLeg`'s own pre-existing no-retry-cap design.
+
+**Root cause #2 (found while closing a review-flagged test gap for root cause #1's
+fix, not in the original report) — the SAME stranding was still reachable through a
+different door.** `advanceRun`'s own pure barrier check (`pure/run-advance.ts` step 3)
+only ever sees the CURRENT attempt generation's legs; when it fires, `executeAction`'s
+`"advance-step"` case called `handleAdvanceStep` unconditionally, bypassing root cause
+#1's fix entirely. Concretely: a step's generation 0 has one leg fail and a sibling leg
+still `pending` when a deadline-exceeded re-plan bumps the attempt; generation 1's own
+leg confirms; the pure barrier, seeing only generation 1, fires `"advance-step"`
+directly — silently succeeding the run while generation 0's orphaned `pending` leg
+strands forever. Confirmed empirically with a fully unmocked reproduction before being
+fixed. **Fixed:** the same barrier check (and its "not cleared" remediation) is now
+shared by and enforced at BOTH call sites. A fresh submit attempt is deliberately
+never given to an older generation's orphaned leg (only the current generation's) —
+resubmitting it risks a redundant on-chain transaction for work a planner that
+re-derives its plan from live chain state may already independently cover; such an
+orphan instead holds the run open forever (a human-operator-backstop case), never
+silently stranded.
+
+**Added — `reconcileStrandedLegs(ctx)` + `listStrandedSubmittedLegs`:** the above
+prevents this stranding going forward; it does nothing for data already stranded
+before this shipped. `listStrandedSubmittedLegs` (`store/runs.ts`) is a new,
+status-agnostic, cross-run query — every `submitted` leg with a request key, including
+under an already-terminal run (the only way to heal one, since
+`advanceInFlightRunsOnce` never revisits a terminal run again). `reconcileStrandedLegs`
+(`runs-driver.ts`) groups the results by chain, polls each chain at most once, and
+confirms/fails each leg from the real on-chain result — exactly the hand-healing the
+original handoff describes doing manually for `b1575bed`'s 9 legs. Host-driven cadence,
+same posture as `codexCronotonTickOnce`/`advanceInFlightRunsOnce` — this package does
+not wire its own schedule for it.
+
+Full design writeup: `docs/work/zero-legs-replan-strands-legs/design.md`.
+
+Reviewed via nectar across two passes: the first covered the original fix bundle
+(root cause #1 + the companion sweep) and came back clean on correctness, flagging two
+test-coverage gaps and a plausible-but-unconfirmed cross-generation risk, closed by
+three new regression tests before the second pass. The second, follow-up pass covered
+root cause #2 (discovered while closing those gaps) and the corrected barrier predicate
+— independently reproduced both the bug (via a byte-for-byte revert-and-rerun of the
+new regression test against the old code) and the fix, finding no further defects.
+**1715 specs pass** (108 files, run twice for stability).
+
 ## 0.30.1 — 2026-12-06
 
 **PATCH — three fixes shipping together: a single-tx-first headroom guard against firing a boundary transaction that then reverts, plus closing every path that guard's own ceiling resolution could throw out of.**

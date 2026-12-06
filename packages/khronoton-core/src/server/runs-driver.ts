@@ -43,6 +43,7 @@ import {
   insertRunLeg,
   listInFlightRuns,
   listRunLegs,
+  listStrandedSubmittedLegs,
   claimLegForSubmit,
   releaseLegClaim,
   markLegConfirmed,
@@ -334,9 +335,12 @@ function handleAdvanceStep(run: CodexCronotonRunRow, now: Date, ctx: RunsDriverC
  * genuine re-plan after a leg failure (`replanOrFail`, prior legs for this
  * step already exist). The `isReplan` check below distinguishes them: a
  * `mode: 'planner'` step looks its `planner_name` up in Phase 4's
- * `StepPlanner` registry and calls it to produce this pass's legs (zero legs
- * is treated exactly like a cleared barrier, matching `handleAdvanceStep`'s
- * own terminal-vs-advance branch verbatim rather than duplicating it) — on a
+ * `StepPlanner` registry and calls it to produce this pass's legs. Zero legs
+ * does NOT mean "treat this like a cleared barrier" — a review finding
+ * (docs/work/zero-legs-replan-strands-legs/design.md) caught an earlier
+ * version doing exactly that and stranding a step's own still-`submitted`
+ * legs; `handleReplanStepInner`'s zero-legs branch below mirrors
+ * `advanceRun`'s own barrier predicate explicitly instead — on a
  * genuine re-plan, the new legs land at a bumped `attempt` generation and a
  * fresh `leg_index` range (never colliding with the prior generation's now-
  * failed legs), and the run's `attempt` counter and step deadline are
@@ -415,6 +419,125 @@ async function handleReplanStep(
   }
 }
 
+/**
+ * A `submitted` leg whose own declared `ttl` (seconds, from its stored
+ * `definition_json.config.ttl`) has elapsed since `submitted_at` can
+ * MATHEMATICALLY never land — Chainweb itself rejects an expired command at
+ * mine time, it is not merely "slow." Used ONLY to bound
+ * `handleReplanStepInner`'s zero-new-legs branch below: a `pending` leg
+ * (never even submitted) is NEVER considered unrecoverable this way —
+ * `handleSubmitLeg`'s own "no retry cap" design already accepts that a
+ * perpetually-failing submission loops forever with a human operator as the
+ * backstop (see its own doc comment), and this check must not change that
+ * just because the step happens to ALSO be driven through this branch.
+ * Returns `false` (never assume expired) if the stored definition can't be
+ * parsed — `parseLegDefinition`'s own throw is for the submit path's
+ * benefit, not this one's.
+ */
+function isLegUnrecoverable(leg: CodexCronotonRunLegRow, now: Date): boolean {
+  if (leg.status !== "submitted" || !leg.submitted_at) return false;
+  try {
+    const def = parseLegDefinition(leg.definition_json);
+    const ttlMs = def.config.ttl * 1000;
+    return now.getTime() - new Date(leg.submitted_at).getTime() > ttlMs;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * A step's barrier is "no leg this step has EVER produced, across EVERY
+ * attempt generation, is still OPEN (`pending` or `submitted`)" —
+ * deliberately NOT attempt-filtered the way `driveRunOnce`'s own
+ * `stepLegs` (fed to the pure `advanceRun`) is, and deliberately NOT
+ * `every(l.status === "confirmed")` either: a `failed` leg is terminal,
+ * EXPECTED debris, not an orphan. A failed leg is exactly what triggers a
+ * genuine re-plan in the first place (`advanceRun`'s steps 5/6) — by the
+ * time a NEWER generation exists (or the SAME generation's planner looked
+ * at live state and decided no further legs are needed), that failed leg
+ * has already done its job of causing the re-plan; it must never again
+ * block the step from ever advancing, or a run that legitimately recovers
+ * from a single failed leg (every other leg confirmed, the registered
+ * planner's own authority says nothing more is owed) would hang open
+ * forever. Only a `pending`/`submitted` leg — one that never got a chance
+ * to resolve at all — represents the stranding risk this whole fix exists
+ * to close; this mirrors the handoff's own original framing
+ * (`inflight = status is 'submitted' or 'pending'`) rather than the
+ * stricter, INCORRECT "all confirmed" an earlier version of this fix used
+ * (caught by a review finding: it broke every genuine-re-plan-after-a-
+ * failure scenario once wired into `executeAction`'s `"advance-step"`
+ * case below, since an old generation's `failed` leg can never become
+ * `confirmed`). `[].every(...)` is vacuously `true` (nothing owed from
+ * the start, unchanged original behavior for a step that has never
+ * produced a leg). Shared by `handleReplanStepInner`'s zero-new-legs
+ * branch below AND `executeAction`'s `"advance-step"` case — see that
+ * case's own doc comment for why a SECOND, independent check is needed
+ * there too.
+ */
+function isStepBarrierCleared(existingStepLegs: readonly CodexCronotonRunLegRow[]): boolean {
+  return existingStepLegs.every((l) => l.status === "confirmed" || l.status === "failed");
+}
+
+/**
+ * When a step's barrier (see {@link isStepBarrierCleared}) is NOT cleared,
+ * this is the shared remediation both call sites named on that function's
+ * own doc comment fall back to instead of advancing: submit any `pending`
+ * leg of the CURRENT attempt generation (never got a chance to submit —
+ * see handleReplanStepInner's own doc comment for why), poll every
+ * `submitted` leg of ANY generation (healing a stranded-in-an-OLDER-
+ * generation leg too — polling only ever READS real on-chain state for a
+ * request key that already exists, so it can never create duplicate
+ * work), and fail the run outright if every leg still open afterward is
+ * TTL-unrecoverable (see `isLegUnrecoverable`'s own doc — a `pending` leg
+ * is NEVER considered this way).
+ *
+ * Deliberately `leg.attempt === run.attempt` gates ONLY the submit side —
+ * a review finding (docs/work/zero-legs-replan-strands-legs/design.md's
+ * "cross-generation orphans") flagged that submitting an OLDER
+ * generation's own orphaned `pending` leg (left behind mid-step by a
+ * genuine re-plan triggered by a SIBLING leg failing — this leg never got
+ * a submit attempt at all before its own generation was superseded) could
+ * duplicate work a planner that re-derives its plan from live on-chain
+ * state (e.g. `ouronet.aqp-evict`) has already independently covered in
+ * the CURRENT generation. Leaving such an orphan un-resubmitted holds the
+ * run open forever instead (a human-operator-backstop case, same posture
+ * as `handleSubmitLeg`'s own "no retry cap" design) — never silently
+ * stranding it, which is exactly the "7 pending" half of the original
+ * incident report.
+ *
+ * Returns whether this call made any REAL mutation — a fresh submit, a
+ * poll landing something, or a fail-run write — NEVER unconditionally
+ * `true`. Both callers rely on this to decide whether to keep looping
+ * (`driveRunOnce`'s own outer loop): reporting progress that didn't
+ * actually happen would re-invoke the planner (or re-check the barrier) in
+ * a tight synchronous loop with nothing new to show for it.
+ */
+async function settleNonTerminalStepLegs(
+  run: CodexCronotonRunRow,
+  step: CodexCronotonStepRow,
+  existingStepLegs: readonly CodexCronotonRunLegRow[],
+  now: Date,
+  ctx: RunsDriverCtx,
+): Promise<boolean> {
+  let progressed = false;
+  for (const leg of existingStepLegs) {
+    if (leg.status === "pending" && leg.attempt === run.attempt) {
+      if (await handleSubmitLeg(leg.leg_index, run, existingStepLegs, now, ctx)) progressed = true;
+    }
+  }
+  if (await handlePoll(existingStepLegs, step, ctx)) progressed = true;
+
+  // Re-read fresh — the submit/poll above may have just changed some leg's
+  // status.
+  const refreshed = listRunLegs(run.id, { db: ctx.db }).filter((l) => l.step_index === run.step_index);
+  const stillOpen = refreshed.filter((l) => l.status !== "confirmed" && l.status !== "failed");
+  if (stillOpen.length > 0 && stillOpen.every((l) => isLegUnrecoverable(l, now))) {
+    return handleFailRun(run, "a submitted leg's own ttl elapsed without ever landing on-chain", ctx);
+  }
+
+  return progressed;
+}
+
 async function handleReplanStepInner(
   run: CodexCronotonRunRow,
   step: CodexCronotonStepRow,
@@ -437,22 +560,41 @@ async function handleReplanStepInner(
     const normalized = normalizePlannerResult(rawResult);
     const legs = normalized.legs;
     if (legs.length === 0) {
-      // The planner decided this step needs no work this pass (e.g. nothing
-      // owed) — treat exactly like a cleared barrier, matching
-      // `handleAdvanceStep`'s own terminal-vs-advance branch verbatim rather
-      // than duplicating it. A review finding caught that an EARLIER version
-      // returned here before ever reaching the yield-write below, silently
-      // discarding a yield a planner reported alongside zero legs (e.g. "I
-      // confirmed there's nothing to do, and here's the value that proves
-      // it") — this step's barrier is cleared either way, so its yield (if
-      // any) is just as real and must still be persisted.
+      // The planner decided it has no MORE work this pass — but that is
+      // NOT the same thing as "this step's barrier is cleared." A review
+      // finding (see docs/work/zero-legs-replan-strands-legs/design.md)
+      // caught this branch advancing/succeeding the run unconditionally
+      // even when the step's OWN previously-created legs had not ALL
+      // reached a terminal status yet — e.g. a parallel step's tail legs,
+      // already landed on-chain, just not yet poll-confirmed, left
+      // permanently `submitted` forever once the run moved on. "Planner has
+      // no more work" AND "every existing leg of this step is terminal"
+      // must BOTH hold before advancing.
       if (normalized.yield !== undefined && step.yield_as) {
+        // A review finding caught an EARLIER version returning here before
+        // ever reaching this write, silently discarding a yield a planner
+        // reported alongside zero legs (e.g. "I confirmed there's nothing
+        // to do, and here's the value that proves it") — the yield is just
+        // as real whether or not the barrier can clear THIS pass.
         upsertYield(
           { runId: run.id, name: step.yield_as, value: normalized.yield, stepIndex: run.step_index },
           { db: ctx.db },
         );
       }
-      return handleAdvanceStep(run, now, ctx);
+
+      const existingStepLegs = allRunLegs.filter((l) => l.step_index === run.step_index);
+      if (isStepBarrierCleared(existingStepLegs)) {
+        // Either genuinely zero legs ever (nothing owed from the start),
+        // or every leg this step ever produced, across every generation,
+        // has already confirmed.
+        return handleAdvanceStep(run, now, ctx);
+      }
+
+      // Non-terminal work remains across SOME generation of this step's
+      // legs — see `settleNonTerminalStepLegs`'s own doc comment for the
+      // full reasoning (submit-gated to the CURRENT generation only, poll
+      // + TTL-fail span every generation).
+      return settleNonTerminalStepLegs(run, step, existingStepLegs, now, ctx);
     }
 
     // Every generation of this step's legs, NOT attempt-filtered — unlike
@@ -585,8 +727,29 @@ async function executeAction(
       return handleSubmitLeg(action.legIndex, run, stepLegs, now, ctx);
     case "poll":
       return handlePoll(stepLegs, step, ctx);
-    case "advance-step":
-      return handleAdvanceStep(run, now, ctx);
+    case "advance-step": {
+      // `advanceRun`'s own step-3 barrier check (pure/run-advance.ts) only
+      // ever sees the CURRENT attempt generation's legs — `stepLegs`,
+      // exactly like `driveRunOnce` feeds it. That is correct for deciding
+      // "is THIS generation's work done," but it has no way to know about
+      // an OLDER generation's own orphaned, never-resolved leg (left
+      // behind when a genuine re-plan bumped `attempt` — see
+      // `settleNonTerminalStepLegs`'s own doc comment for how that
+      // happens). A review finding traced a concrete case: a planner step
+      // whose CURRENT generation is fully confirmed dispatches
+      // "advance-step" DIRECTLY here, bypassing
+      // `handleReplanStepInner`'s own (correctly widened) zero-legs-branch
+      // barrier check entirely — silently succeeding the run while an
+      // older generation's `pending` leg sits stranded forever, the exact
+      // bug this whole fix exists to close, just reached by a different
+      // door. Re-checking the SAME cross-generation barrier here before
+      // ever calling `handleAdvanceStep` closes that door too.
+      const existingStepLegs = allRunLegs.filter((l) => l.step_index === run.step_index);
+      if (isStepBarrierCleared(existingStepLegs)) {
+        return handleAdvanceStep(run, now, ctx);
+      }
+      return settleNonTerminalStepLegs(run, step, existingStepLegs, now, ctx);
+    }
     case "replan-step":
       return handleReplanStep(run, step, allRunLegs, now, ctx);
     case "fail-run":
@@ -713,4 +876,72 @@ export async function advanceInFlightRunsOnce(
   }
 
   return { drivenIds, erroredIds };
+}
+
+/**
+ * Reconcile every STRANDED `submitted` leg (across ALL runs, any status —
+ * see {@link listStrandedSubmittedLegs}) against the real on-chain result,
+ * by `/poll`ing its own request key — the RECOMMENDED COMPANION to
+ * `handleReplanStepInner`'s zero-new-legs fix (see
+ * docs/work/zero-legs-replan-strands-legs/design.md): that fix prevents
+ * this stranding going forward, but does nothing for a leg a run already
+ * left stuck BEFORE the fix shipped, nor for any OTHER cause of the same
+ * stuck-`submitted`-forever shape this package hasn't anticipated. A host
+ * calls this on its own periodic cadence — this package does not wire one
+ * itself, same posture as {@link codexCronotonTickOnce}/
+ * {@link advanceInFlightRunsOnce}, both already host-driven.
+ *
+ * Deliberately does NOT write yields the way {@link handlePoll} does for a
+ * live run's `mode:'single'` step — a leg stranded long enough to need
+ * this sweep is, in practice, almost always under a run that has ALREADY
+ * gone terminal, so there is no live yield pool left for a freshly
+ * confirmed value to usefully join. Grouped per chain, mirroring
+ * `handlePoll`'s own "one request per chain" shape, so reconciling many
+ * stranded legs across many runs still costs at most one `pollRequestKeys`
+ * call per distinct chain, not one per leg.
+ */
+export async function reconcileStrandedLegs(
+  ctx: RunsDriverCtx,
+): Promise<{ confirmed: number; failed: number }> {
+  const stranded = listStrandedSubmittedLegs({ db: ctx.db });
+
+  const byChain = new Map<
+    string,
+    Array<CodexCronotonRunLegRow & { request_key: string; chain_id: string }>
+  >();
+  for (const leg of stranded) {
+    // The query itself already filters to `request_key IS NOT NULL`; the
+    // `chain_id` check is defensive (a leg is always stamped both fields
+    // together by `markLegSubmitted`, but never trust a DB read to match a
+    // TS type's non-null promise without a runtime check).
+    if (!leg.request_key || !leg.chain_id) continue;
+    const group = byChain.get(leg.chain_id) ?? [];
+    group.push(leg as CodexCronotonRunLegRow & { request_key: string; chain_id: string });
+    byChain.set(leg.chain_id, group);
+  }
+
+  let confirmed = 0;
+  let failed = 0;
+  for (const [chainId, legsForChain] of byChain) {
+    const client = ctx.runtime.createClient(ctx.runtime.getPactUrl(chainId));
+    const polled =
+      (await client.pollRequestKeys?.(legsForChain.map((l) => l.request_key), chainId)) ?? {};
+    for (const leg of legsForChain) {
+      const landed = polled[leg.request_key];
+      if (!landed) continue; // still pending — absent key means "not landed yet"
+      if (landed.result.status === "success") {
+        markLegConfirmed(leg.id, { db: ctx.db });
+        confirmed += 1;
+      } else {
+        markLegFailed(
+          leg.id,
+          { errorMessage: landed.result.error?.message ?? "transaction failed on-chain" },
+          { db: ctx.db },
+        );
+        failed += 1;
+      }
+    }
+  }
+
+  return { confirmed, failed };
 }
