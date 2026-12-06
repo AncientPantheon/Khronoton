@@ -204,6 +204,63 @@ describe("attemptSingleTxFirst — refused specifically for exceeding the gas ce
   });
 });
 
+describe("attemptSingleTxFirst — fits under the block ceiling but over the single-tx headroom guard", () => {
+  it("fans (returns { fired: false }, no fire record) when the probe meters in the top band that would exhaust at mine time", async () => {
+    const id = seedCronoton({ trySingleTxFirst: true });
+    const row = db.prepare(`SELECT * FROM codex_cronotons WHERE id = ?`).get(id) as never;
+
+    // Probe meters 1,960,000 — UNDER the 2,000,000 block ceiling (so the strict
+    // over-ceiling refusal does NOT fire) AND under maxSimulatedGasFor(2e6) =
+    // 1,989,402, so the size-drift bound ALONE would have FIRED this. It is over
+    // the ceiling*0.975 safety floor (1,950,000), so the conservative guard fans
+    // it. This is exactly the band IgnisDistributor sat in: the mined tx would
+    // pay state drift on top and revert with `Gas limit "2000000"exceeded: ...`.
+    dirtyRead.mockResolvedValue({ result: { status: "success", data: "OK" }, gas: 1_960_000 });
+
+    const attempt = await attemptSingleTxFirst(row, { db, runtime: makeRuntime(), resolver: makeResolver() });
+
+    expect(attempt).toEqual({ fired: false });
+    expect(submit).not.toHaveBeenCalled();
+
+    const { fires } = listFires(id, {}, { db });
+    expect(fires).toHaveLength(0);
+  });
+
+  it("still fires when the probe is comfortably under the headroom guard", async () => {
+    const id = seedCronoton({ trySingleTxFirst: true });
+    const row = db.prepare(`SELECT * FROM codex_cronotons WHERE id = ?`).get(id) as never;
+
+    // 1,000,000 << guard (1,950,000) — fires as a single tx, exactly as before.
+    dirtyRead.mockResolvedValue({ result: { status: "success", data: "OK" }, gas: 1_000_000 });
+
+    const attempt = await attemptSingleTxFirst(row, { db, runtime: makeRuntime(), resolver: makeResolver() });
+
+    expect(attempt.fired).toBe(true);
+    expect(attempt.result?.ok).toBe(true);
+    expect(listFires(id, {}, { db }).fires).toHaveLength(1);
+  });
+
+  it("honours a config.singleTxGasGuard override", async () => {
+    const id = seedCronoton({ trySingleTxFirst: true });
+    const row = db.prepare(`SELECT * FROM codex_cronotons WHERE id = ?`).get(id) as never;
+
+    // Override the guard low; a probe over it fans even though it is far under
+    // the 2,000,000 ceiling. Mirrors fireWithServerResolver's own override.
+    dirtyRead.mockResolvedValue({ result: { status: "success", data: "OK" }, gas: 1_600_000 });
+
+    const attempt = await attemptSingleTxFirst(row, {
+      db,
+      runtime: makeRuntime(),
+      resolver: makeResolver(),
+      config: { singleTxGasGuard: 1_500_000 },
+    });
+
+    expect(attempt).toEqual({ fired: false });
+    expect(submit).not.toHaveBeenCalled();
+    expect(listFires(id, {}, { db }).fires).toHaveLength(0);
+  });
+});
+
 describe("attemptSingleTxFirst — a server-resolver postpone is never recorded as a failure (regression)", () => {
   it("returns { fired: false } with NO fire record when fireByServerResolver's own safety-guard simulate postpones, never treating it as a genuine on-chain failure", async () => {
     registerServerResolver("single-tx-test-postpone", {

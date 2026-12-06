@@ -24,6 +24,14 @@
  *     refuse-unmineable signal) -> `{ fired: false }` with NO fire record
  *     written at all; the caller alone decides what happens next (fall
  *     through to its own chained/plain path).
+ *   - simulate FITS strictly under the block ceiling but its `gasUsed` is over
+ *     the single-tx headroom guard — the more conservative of
+ *     `maxSimulatedGasFor(ceiling)` (ceiling minus size + overhead + the ~0.5%
+ *     size-drift reserve) and `ceiling * SINGLE_TX_FAN_SAFETY_FRACTION` (an
+ *     extra ~2.5% cushion for state drift), because a `/local` probe
+ *     under-predicts a state-dependent flow's mined cost -> `{ fired: false }`,
+ *     no fire record; a mined tx in that top band would exhaust its budget and
+ *     revert, so it fans instead of firing-then-failing.
  *   - any OTHER simulate failure (a genuine, non-gas Pact error) -> throws,
  *     never silently treated as "doesn't fit."
  *   - `row.server_resolver` registered as a MULTI-TX orchestrator ->
@@ -48,8 +56,9 @@
  *     still, so the caller never falls back to the chain at this point (Pact
  *     transactions are atomic — no partial state to recover from).
  */
-import { executeCodexTransaction } from "./executor.js";
+import { executeCodexTransaction, resolveCeiling } from "./executor.js";
 import { fireByServerResolver, getServerResolver } from "./resolvers.js";
+import { maxSimulatedGasFor } from "./pure/gas-declaration.js";
 import { rowToDefinition } from "./store/mappers.js";
 import { recordAndFinalizeFire, type FireAndRecordCtx, type FireAndRecordExtras } from "./fire-and-record.js";
 import type { CodexCronotonRow, FireResult } from "./types.js";
@@ -62,6 +71,22 @@ const SINGLE_TX_AUDIT_ACTION = {
   success: "codex_cronoton.single_tx.fire",
   failure: "codex_cronoton.single_tx.fire_failed",
 };
+
+/**
+ * Extra-conservative headroom for the single-tx-first fan decision, as a
+ * FRACTION of the block ceiling. `maxSimulatedGasFor` reserves only size +
+ * overhead + the ~0.5% size-drift — but a STATE-DEPENDENT full-flow can meter
+ * MORE on-chain than its `/local` probe by more than that, because the owed-leg
+ * set / elite read it loops over can shift between the probe and the mine. We
+ * therefore fan once the probe crosses this fraction of the ceiling: `0.975` ⇒
+ * ~50,000 gas of headroom at a 2,000,000 ceiling (≈ one or two distribution
+ * legs of slack), comfortably clear of the boundary where IgnisDistributor's
+ * probe fit at ~2.00M and the mine reverted at 2,000,115. Expressed as a
+ * fraction (not a hard 1,950,000) so it stays sane if the block ceiling ever
+ * moves. `Math.min` with `maxSimulatedGasFor` keeps the hard size/overhead cap
+ * for small ceilings where the fraction alone would be too loose.
+ */
+const SINGLE_TX_FAN_SAFETY_FRACTION = 0.975;
 
 /**
  * The injected context `attemptSingleTxFirst` runs against. Reuses
@@ -148,7 +173,38 @@ export async function attemptSingleTxFirst(
     throw new Error(sim.error ?? "single-tx simulate failed");
   }
 
-  // Fits — fire via the exact same plain one-shot dispatcher
+  // HEADROOM GUARD — a simulate that FITS strictly under the block ceiling can
+  // still EXHAUST its budget once actually MINED, for two reasons: (1) a mined
+  // tx additionally pays the transaction-SIZE charge + fixed per-tx overhead
+  // the same ceiling must cover, and (2) a STATE-DEPENDENT flow (one looping
+  // over the owed distribution legs / an elite-tier read) meters MORE on-chain
+  // a moment later than it did against the probe's `/local` dirty read. So fan
+  // once the probe crosses the MORE CONSERVATIVE of two bounds:
+  //   - `maxSimulatedGasFor(ceiling)` — ceiling narrowed by size + overhead AND
+  //     the ~0.5% size-drift reserve (the drift-RESERVING variant, NOT the
+  //     tighter `maxSimulatedGasAtLimit` = ceiling − 650 the server-resolver
+  //     guard uses, which trusts the probe as exact and reserves no drift); and
+  //   - `ceiling * SINGLE_TX_FAN_SAFETY_FRACTION` — an extra fixed-percentage
+  //     cushion (~50,000 gas at a 2,000,000 ceiling) for state drift the ~0.5%
+  //     size model does not capture.
+  // Together they keep the decision comfortably clear of the boundary where a
+  // full-flow probe fit just under 2,000,000 and the mine reverted with
+  // `Gas limit "2000000"exceeded: 2000115`. A `/local` probe is NOT a reliable
+  // predictor of a state-dependent mine. Over the guard ⇒ refuse-and-fall-
+  // through, identical contract to the strict over-ceiling refusal above (no
+  // fire record; caller fans into the step chain). A `config.singleTxGasGuard`
+  // override is honoured first.
+  const chainId = definition.config.chainId;
+  const client = ctx.runtime.createClient(ctx.runtime.getPactUrl(chainId));
+  const ceiling = await resolveCeiling(ctx.config?.autoGasCeiling, client, chainId);
+  const guard =
+    ctx.config?.singleTxGasGuard ??
+    Math.min(maxSimulatedGasFor(ceiling), Math.floor(ceiling * SINGLE_TX_FAN_SAFETY_FRACTION));
+  if ((sim.gasUsed ?? 0) > guard) {
+    return { fired: false };
+  }
+
+  // Fits with headroom — fire via the exact same plain one-shot dispatcher
   // `fire-and-record.ts`'s own `fireAndRecord` uses (`ctx` already carries
   // every field `fireByServerResolver`'s opts need structurally, so no
   // separate translation object here either).
