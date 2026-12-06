@@ -385,7 +385,21 @@ export async function fireWithServerResolver(
     opts.onEvent?.({ kind: "postponed", reason: "simulate failed", error: sim.error });
     return postponed(`postponed: simulate failed: ${sim.error ?? "unknown"}`);
   }
-  const guard = opts.config?.singleTxGasGuard ?? (await resolveSingleTxGasGuard(fired, opts));
+  // The derived default (no explicit override) makes a LIVE chain read
+  // (`resolveCeiling` → `client.getBlockGasLimit()`) that an override never
+  // needed. Unlike every other failure on this path, this one is a NEW
+  // network call this function didn't use to make — a node hiccup here must
+  // degrade to the same "postpone, retry next tick" outcome as a failed
+  // simulate, never an uncaught rejection (this function, and its caller
+  // `fireByServerResolver`, are documented to never throw out).
+  let guard: number;
+  try {
+    guard = opts.config?.singleTxGasGuard ?? (await resolveSingleTxGasGuard(fired, opts));
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    opts.onEvent?.({ kind: "postponed", reason: "gas guard resolution failed", error: message });
+    return postponed(`postponed: could not resolve the single-tx gas guard: ${message}`);
+  }
   const gasUsed = sim.gasUsed ?? 0;
   if (gasUsed > guard) {
     opts.onEvent?.({ kind: "postponed", reason: "gas over single-tx guard", gasUsed, guard });

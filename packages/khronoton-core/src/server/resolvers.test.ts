@@ -334,6 +334,120 @@ describe("fireWithServerResolver: single-tx path", () => {
     );
   });
 
+  it(
+    "a REJECTING getBlockGasLimit no longer even reaches this file's own guard — resolveCeiling itself (executor.ts) now absorbs it at the source, so the fire proceeds and SUCCEEDS using the safe static AUTO_GAS_CEILING fallback",
+    async () => {
+      // Superseded scenario, kept as an end-to-end regression: this test
+      // USED to exercise fireWithServerResolver's own try/catch around
+      // `resolveSingleTxGasGuard` (added specifically because a rejecting
+      // `getBlockGasLimit` propagated as an uncaught throw). The ROOT fix
+      // now lives one layer down, in `resolveCeiling` itself (executor.ts) —
+      // it catches a rejecting live fetch and falls back to the static
+      // `AUTO_GAS_CEILING`, exactly like it already did for an absent
+      // method or an out-of-range resolved value, matching
+      // `ChainClient.getBlockGasLimit`'s own doc comment verbatim ("falls
+      // back... on ANY FAILURE OR ABSENCE"). That benefits EVERY caller,
+      // including `resolveSingleTxGasGuard` here — so this exact hiccup no
+      // longer even reaches this file's own try/catch below; it degrades
+      // all the way through to a NORMAL, SUCCESSFUL fire. The try/catch
+      // below stays as defense-in-depth for a DIFFERENT failure
+      // (`runtime.createClient` itself throwing synchronously — see the
+      // next test), not because this scenario still needs it.
+      const settle = vi.fn();
+      registerServerResolver("fire-single-ceiling-degrades", {
+        kind: "single-tx",
+        resolve: () => ({ plan: [{ t: "a" }], payload: {} }),
+        settle,
+      });
+      const exec = vi
+        .fn()
+        .mockResolvedValueOnce({ ok: true, mode: "simulate", gasUsed: 700, terminalIntent: null } as SimulateResult)
+        .mockResolvedValueOnce({ ok: true, mode: "fire", requestKey: "RK-1", chainId: "0" } as never);
+      const def = { ...baseDef, serverResolver: "fire-single-ceiling-degrades" };
+      const runtime = {
+        getPactUrl: (c: string) => `https://node/${c}`,
+        createClient: () => ({
+          getBlockGasLimit: async () => {
+            throw new Error("ECONNREFUSED: node unreachable");
+          },
+        }),
+      } as unknown as ChainRuntime;
+
+      const result = await fireWithServerResolver(def, {}, { exec, runtime });
+
+      expect(exec).toHaveBeenCalledTimes(2); // simulate, then the real fire
+      expect(result.ok).toBe(true);
+    },
+  );
+
+  it(
+    "postpones (does NOT throw out) when `runtime.createClient` itself throws synchronously while resolving the derived guard — a different, still-real failure the try/catch below genuinely guards against",
+    async () => {
+      // WHY: `fireByServerResolver`'s own module doc states the fire
+      // dispatcher NEVER throws (the tick reads `result.ok`) — the multi-tx
+      // branch already honors this with its own try/catch around
+      // `dispatchMultiTxResolver`. `resolveSingleTxGasGuard` calls
+      // `opts.runtime!.createClient(...)` BEFORE it ever reaches
+      // `resolveCeiling` — a malformed/misbehaving adapter throwing there
+      // synchronously is a genuinely different failure mode than a
+      // rejecting `getBlockGasLimit` (now absorbed one layer down) and must
+      // degrade to the same retried-next-tick postpone, never an uncaught
+      // rejection.
+      const settle = vi.fn();
+      registerServerResolver("fire-single-createclient-throws", {
+        kind: "single-tx",
+        resolve: () => ({ plan: [{ t: "a" }], payload: {} }),
+        settle,
+      });
+      const exec = vi.fn().mockResolvedValueOnce({
+        ok: true,
+        mode: "simulate",
+        gasUsed: 700,
+        terminalIntent: null,
+      } as SimulateResult);
+      const def = { ...baseDef, serverResolver: "fire-single-createclient-throws" };
+      const runtime = {
+        getPactUrl: (c: string) => `https://node/${c}`,
+        createClient: () => {
+          throw new Error("malformed adapter: createClient threw");
+        },
+      } as unknown as ChainRuntime;
+
+      const result = await fireWithServerResolver(def, {}, { exec, runtime });
+
+      expect(exec).toHaveBeenCalledTimes(1);
+      expect(settle).not.toHaveBeenCalled();
+      expect(result.ok).toBe(false);
+      expect(result.error).toMatch(/malformed adapter|gas guard/i);
+    },
+  );
+
+  it("the SAME createClient-throws failure never escapes fireByServerResolver's kind-routing wrapper either", async () => {
+    const settle = vi.fn();
+    registerServerResolver("by-single-createclient-throws", {
+      kind: "single-tx",
+      resolve: () => ({ plan: [], payload: {} }),
+      settle,
+    });
+    const exec = vi.fn().mockResolvedValueOnce({
+      ok: true,
+      mode: "simulate",
+      gasUsed: 700,
+      terminalIntent: null,
+    } as SimulateResult);
+    const def = { ...baseDef, serverResolver: "by-single-createclient-throws" };
+    const runtime = {
+      getPactUrl: (c: string) => `https://node/${c}`,
+      createClient: () => {
+        throw new Error("malformed adapter: createClient threw");
+      },
+    } as unknown as ChainRuntime;
+
+    await expect(fireByServerResolver(def, {}, { exec, runtime })).resolves.toMatchObject({
+      ok: false,
+    });
+  });
+
   it("an explicit config.singleTxGasGuard override still takes priority over the derived default, unchanged behavior", async () => {
     // WHY: `config.singleTxGasGuard` is an explicit override seam (same
     // pattern `config.autoGasCeiling` already uses) — a caller that sets it

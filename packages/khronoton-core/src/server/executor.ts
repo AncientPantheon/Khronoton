@@ -124,12 +124,24 @@ export function __clearCeilingCacheForTests(): void {
  * for this chain when still fresh; else a best-effort live fetch off the
  * ALREADY-CONSTRUCTED client for this fire's own chain, cached for
  * {@link CEILING_CACHE_TTL_MS}; else the static fallback. Never throws —
- * `getBlockGasLimit` failures are absorbed by the adapter itself (see
- * `blockchain/stoachain.ts`), and an out-of-range value from EITHER source
- * falls back to `AUTO_GAS_CEILING` rather than being trusted verbatim (and
- * is never cached as a sane value in that case — `AUTO_GAS_CEILING` itself
- * IS cached, so a chain whose adapter keeps failing doesn't re-attempt the
- * live fetch on every single call either).
+ * genuinely GUARANTEED here, not merely assumed of the injected adapter: a
+ * REJECTING `getBlockGasLimit` is caught and treated exactly like an absent
+ * method or an out-of-range resolved value, all three falling back to
+ * `AUTO_GAS_CEILING` rather than propagating (matching
+ * `ChainClient.getBlockGasLimit`'s own doc comment verbatim — "the executor
+ * falls back to `Config.autoGasCeiling`/`AUTO_GAS_CEILING` on ANY FAILURE OR
+ * ABSENCE" — a real adapter's live call CAN reject (node down, RPC error,
+ * timeout), and an earlier version of this function only handled "resolved
+ * to something insane," silently violating that seam's own documented
+ * promise and letting a transient node hiccup propagate as an uncaught
+ * throw out of every `simulate`/`fire`/`submit` call, and — via
+ * `single-tx.ts`'s own headroom guard — out of a path that is itself
+ * documented to never throw for this exact class of reason. (`dirtyReadPlan`
+ * is NOT a beneficiary here — it deliberately never calls this function at
+ * all; see its own doc for why its read ceiling is a fixed constant.)
+ * A failure is never cached as a sane value either — `AUTO_GAS_CEILING`
+ * itself IS cached, so a chain whose adapter keeps failing doesn't
+ * re-attempt the live fetch on every single call.
  *
  * Takes the override as a plain `number | undefined`, not a whole
  * `ExecutorCtx` — {@link dirtyReadPlan} has no `ExecutorCtx` of its own (no
@@ -149,7 +161,15 @@ export async function resolveCeiling(
   const cached = ceilingCache.get(chainId);
   if (cached && cached.expiresAt > now) return cached.value;
 
-  const live = await client.getBlockGasLimit?.();
+  let live: number | undefined;
+  try {
+    live = await client.getBlockGasLimit?.();
+  } catch {
+    // A rejecting live fetch is just another form of "the adapter couldn't
+    // give us a sane live value" — degrade exactly like an absent method or
+    // an out-of-range resolved value, never propagate.
+    live = undefined;
+  }
   const resolved = isSaneCeiling(live) ? live : AUTO_GAS_CEILING;
   ceilingCache.set(chainId, { value: resolved, expiresAt: now + CEILING_CACHE_TTL_MS });
   return resolved;

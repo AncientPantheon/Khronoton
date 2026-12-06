@@ -259,6 +259,93 @@ describe("attemptSingleTxFirst — fits under the block ceiling but over the sin
     expect(submit).not.toHaveBeenCalled();
     expect(listFires(id, {}, { db }).fires).toHaveLength(0);
   });
+
+  it(
+    "never throws — fires normally, using the safe static AUTO_GAS_CEILING fallback — when the live ceiling read hiccups while resolving the headroom guard",
+    async () => {
+      // WHY THIS MATTERS MORE HERE THAN EVEN IN resolvers.ts: `tick.ts` calls
+      // `claimDueCodexCronoton` BEFORE `attemptSingleTxFirst`, which already
+      // advances/clears `next_fire_at` for this row. If this threw instead of
+      // resolving, `tick.ts`'s outer per-row catch would land the row in
+      // `skippedIds` with NO fire record and NO terminal intent applied — for
+      // a ONE-TIME single-tx-first row, that permanently orphans it (the
+      // schedule never re-arms, the row never gets another chance).
+      //
+      // The fix lives at the ROOT: `resolveCeiling` itself (executor.ts) now
+      // catches a rejecting `getBlockGasLimit` and falls back to the static
+      // `AUTO_GAS_CEILING`, exactly like it already did for an absent method
+      // or an out-of-range resolved value — matching `ChainClient.
+      // getBlockGasLimit`'s own doc comment verbatim ("falls back... on ANY
+      // FAILURE OR ABSENCE"). This benefits EVERY caller (the initial
+      // simulate's own internal `resolveCeiling` call, AND this headroom
+      // guard's), so a transient hiccup degrades all the way to a NORMAL,
+      // SUCCESSFUL fire using the known-good static default — strictly
+      // better than either throwing OR needlessly fanning a tx that would
+      // have fit fine under the real ceiling anyway.
+      const id = seedCronoton({ trySingleTxFirst: true });
+      const row = db.prepare(`SELECT * FROM codex_cronotons WHERE id = ?`).get(id) as never;
+
+      // Comfortably under AUTO_GAS_CEILING (2,000,000) — the fallback the
+      // hiccup degrades to — so firing is still the correct outcome.
+      dirtyRead.mockResolvedValue({ result: { status: "success", data: "OK" }, gas: 1_000_000 });
+      const runtime = makeRuntime();
+      currentClient = {
+        dirtyRead,
+        submit,
+        listen,
+        getBlockGasLimit: async () => {
+          throw new Error("ECONNREFUSED: node unreachable");
+        },
+      };
+
+      const attempt = await attemptSingleTxFirst(row, { db, runtime, resolver: makeResolver() });
+
+      expect(attempt.fired).toBe(true);
+      expect(attempt.result?.ok).toBe(true);
+      expect(listFires(id, {}, { db }).fires).toHaveLength(1);
+    },
+  );
+
+  it(
+    "falls through to { fired: false } — never throws — when runtime.createClient itself throws synchronously while resolving the headroom guard's ceiling",
+    async () => {
+      // A DIFFERENT, still-real failure mode than a rejecting
+      // `getBlockGasLimit` (now absorbed inside `resolveCeiling` itself,
+      // see the test above): `createClient`/`getPactUrl` are called BEFORE
+      // `resolveCeiling` is ever reached, so a malformed/misbehaving
+      // adapter throwing there synchronously is NOT covered by that fix —
+      // structurally identical to the gap `resolvers.ts`'s own
+      // `resolveSingleTxGasGuard` guards against for ITS OWN `createClient`
+      // call. `tick.ts` has ALREADY advanced/cleared `next_fire_at` for
+      // this row by the time this code runs (`claimDueCodexCronoton` runs
+      // before `attemptSingleTxFirst`) — an uncaught throw here would
+      // permanently orphan a one-time row exactly like the original bug
+      // this whole fix exists to close, just via a sibling trigger.
+      const id = seedCronoton({ trySingleTxFirst: true });
+      const row = db.prepare(`SELECT * FROM codex_cronotons WHERE id = ?`).get(id) as never;
+
+      dirtyRead.mockResolvedValue({ result: { status: "success", data: "OK" }, gas: 1_000_000 });
+      // The initial simulate ALSO calls `runtime.createClient` (unconditionally,
+      // even for manual gas — `runSimulate`'s own `resolveCeiling` call) —
+      // that first call must succeed normally so the failure is isolated to
+      // THIS headroom-guard code's own (second) call, not the simulate's.
+      let calls = 0;
+      const runtime: ChainRuntime = {
+        ...makeRuntime(),
+        createClient: (..._a: unknown[]) => {
+          calls += 1;
+          if (calls === 1) return currentClient;
+          throw new Error("malformed adapter: createClient threw");
+        },
+      };
+
+      const attempt = await attemptSingleTxFirst(row, { db, runtime, resolver: makeResolver() });
+
+      expect(attempt).toEqual({ fired: false });
+      expect(submit).not.toHaveBeenCalled();
+      expect(listFires(id, {}, { db }).fires).toHaveLength(0);
+    },
+  );
 });
 
 describe("attemptSingleTxFirst — a server-resolver postpone is never recorded as a failure (regression)", () => {

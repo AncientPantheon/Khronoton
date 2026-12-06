@@ -4,6 +4,90 @@ All notable changes to `@ancientpantheon/khronoton-core`.
 
 The engine's pre-extraction history lives in the AncientHoldings hub, whose inline scheduler ("Cronoton") this package extracts and generalises.
 
+## 0.30.1 — 2026-12-06
+
+**PATCH — three fixes shipping together: a single-tx-first headroom guard against firing a boundary transaction that then reverts, plus closing every path that guard's own ceiling resolution could throw out of.**
+
+**Fix 1 — `single-tx.ts`'s `attemptSingleTxFirst` could fire a transaction that
+was always going to revert.** Its only fan trigger was a STRICT over-ceiling
+breach on the `/local` probe (`!sim.ok` with a numeric `gasUsed`). A
+STATE-DEPENDENT full flow (one looping over owed distribution legs) can meter
+MORE on-chain at actual mine time than its probe predicted — plus a mined tx
+additionally pays size+overhead the same ceiling must cover. Measured live:
+`IgnisDistributor`'s probe fit just under a 2,000,000 ceiling, fired as one
+tx, and reverted with `"Gas limit \"2000000\"exceeded: 2000115"` — real gas
+burned on a transaction that could never have succeeded, instead of safely
+fanning into its 12-step chain. `OuroMinterStageTwo` (same flags) never hits
+this: its full-flow is comfortably over the ceiling on fan days (the strict
+refusal catches it) and comfortably under on single days — never on the
+boundary the way Ignis's flow sits. **Fixed:** after a successful simulate,
+before firing, a new headroom guard fans instead when `gasUsed` exceeds the
+more conservative of `maxSimulatedGasFor(ceiling)` (`pure/gas-declaration.ts`'s
+own drift-RESERVING variant — ceiling minus size, overhead, and the full
+~0.5% size-drift reserve, since a `/local` probe is not a reliable predictor
+of a state-dependent mine) and `ceiling * 0.975` (an extra ~2.5% cushion for
+state drift the size model alone doesn't capture) — effectively `1,950,000`
+at today's 2,000,000 ceiling. A `config.singleTxGasGuard` override wins
+first, same precedent as `config.autoGasCeiling`. Three tests pin the band
+(a probe at 1,960,000 — which the size-drift bound alone would have fired —
+now fans; a comfortably-fitting probe still fires; the override still wins).
+
+**Fix 2 — the guard's own ceiling resolution could throw OUT of two
+documented-never-throw paths, permanently orphaning a one-time row.**
+Resolving the headroom guard's ceiling (`resolveCeiling`, shared with
+`resolvers.ts`'s pre-existing single-tx server-resolver guard) can make a
+LIVE chain read (`client.getBlockGasLimit()`) — and neither call site
+wrapped it. A real adapter's live read failing (node down, RPC error,
+timeout) propagated straight out of `attemptSingleTxFirst` and
+`fireWithServerResolver`/`fireByServerResolver`, both of which are
+documented to never throw (the tick reads `result.ok`). For a ONE-TIME
+single-tx-first row specifically, `tick.ts`'s `claimDueCodexCronoton` runs
+BEFORE either of these — already advancing/clearing `next_fire_at` — so an
+escaped throw permanently orphans the row: no fire record, no terminal
+intent, the schedule never re-arms, and the row never gets another chance.
+For a server-resolver row, the per-row catch isolates it but the schedule
+still looks healthy while nothing it was draining/settling ever lands,
+invisible but for a `console.error`.
+
+**Fixed at the root, not just at each call site:** `resolveCeiling` itself
+(`executor.ts`) now catches a REJECTING `getBlockGasLimit` and falls back
+to the static `AUTO_GAS_CEILING`, exactly like it already did for an absent
+method or an out-of-range resolved value — matching `ChainClient.
+getBlockGasLimit`'s own doc comment verbatim ("falls back... on ANY FAILURE
+OR ABSENCE", `seams.ts`), which the implementation had quietly never
+actually honoured for a rejection. This benefits EVERY caller universally —
+every `simulate`/`fire`/`submit` call across the whole engine, not just
+single-tx-first — so a transient hiccup now degrades all the way through to
+a normal, successful fire using the known-good static default, strictly
+better than either throwing or needlessly fanning a tx that would have fit
+fine under the real ceiling anyway. `resolvers.ts`'s own `fireWithServerResolver`
+and `single-tx.ts`'s new headroom guard BOTH also gained their own `try`/`catch`
+around the remaining, different failure mode this root fix does not cover —
+`runtime.createClient`/`getPactUrl` throwing SYNCHRONOUSLY, which happens
+*before* `resolveCeiling` is ever reached — degrading to the same safe
+postpone/fan outcome. New regression tests cover: `resolveCeiling` itself
+falling back (not throwing) on a rejecting `getBlockGasLimit`
+(`executor.test.ts`); `attemptSingleTxFirst` firing normally (not throwing,
+not fanning) through that same hiccup (`single-tx.test.ts`);
+`attemptSingleTxFirst` falling through to a fan when `createClient` itself
+throws (`single-tx.test.ts`); `fireWithServerResolver`/`fireByServerResolver`
+degrading to a genuinely successful fire through the `getBlockGasLimit`
+hiccup, and postponing (not throwing) when `createClient` itself throws
+(`resolvers.test.ts`, replacing two now-superseded tests that assumed the
+hiccup would still reach that file's own guard).
+
+Reviewed via nectar across two passes (proportionate to real on-chain
+financial behavior — whether a transaction fires or fans): the first pass
+independently re-verified the core arithmetic (`maxSimulatedGasFor(2e6) =
+1,989,402`, effective guard `1,950,000`) and traced the claim-before-fire
+ordering in `tick.ts` directly rather than trusting the report. The second,
+full-bundle pass caught a HIGH finding — `single-tx.ts`'s own new headroom
+guard had the identical unguarded `createClient`-throws gap `resolvers.ts`'s
+sibling fix was written to close, one call site over, with no test coverage
+— fixed before shipping, plus a LOW doc-accuracy fix (`resolveCeiling`'s own
+doc comment had incorrectly credited `dirtyReadPlan` as a beneficiary; it
+deliberately never calls `resolveCeiling` at all). **1699 specs pass.**
+
 ## 0.30.0 — 2026-12-05
 
 **MINOR — streaming progress for the whole-chain dry run. Real case: a single planner step fanning out to 172 legs, each a signed `/local` round trip — per-STEP progress alone is not enough; per-LEG progress within a step is the real win.**

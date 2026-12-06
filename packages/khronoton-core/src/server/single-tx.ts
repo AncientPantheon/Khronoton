@@ -13,8 +13,9 @@
  * level down):
  *   - `try_single_tx_first` off -> `{ fired: false }` immediately, no
  *     simulate call at all (the ONLY branch allowed to skip simulating).
- *   - simulate fits under the gas ceiling -> fire via `fireByServerResolver`,
- *     then record+finalize+audit via the SAME shared `recordAndFinalizeFire`
+ *   - simulate fits under the gas ceiling AND clears the headroom guard
+ *     below -> fire via `fireByServerResolver`, then record+finalize+audit
+ *     via the SAME shared `recordAndFinalizeFire`
  *     helper (`./fire-and-record.js`) `handlers/execute.ts`'s own fire path
  *     uses — not a parallel reimplementation (a prior version of this
  *     module hand-copied that exact sequence; a review finding closed that
@@ -194,12 +195,30 @@ export async function attemptSingleTxFirst(
   // through, identical contract to the strict over-ceiling refusal above (no
   // fire record; caller fans into the step chain). A `config.singleTxGasGuard`
   // override is honoured first.
-  const chainId = definition.config.chainId;
-  const client = ctx.runtime.createClient(ctx.runtime.getPactUrl(chainId));
-  const ceiling = await resolveCeiling(ctx.config?.autoGasCeiling, client, chainId);
-  const guard =
-    ctx.config?.singleTxGasGuard ??
-    Math.min(maxSimulatedGasFor(ceiling), Math.floor(ceiling * SINGLE_TX_FAN_SAFETY_FRACTION));
+  //
+  // Wrapped in its own try/catch — `createClient`/`getPactUrl` run BEFORE
+  // `resolveCeiling` is ever reached, so a malformed/misbehaving adapter
+  // throwing SYNCHRONOUSLY here is a different failure mode than a rejecting
+  // `getBlockGasLimit` (which `resolveCeiling` itself now absorbs — see that
+  // function's own doc in executor.ts). Mirrors `resolvers.ts`'s identical
+  // guard around its own `resolveSingleTxGasGuard` call for the exact same
+  // reason: by this point `tick.ts` has ALREADY claimed this row (advancing
+  // or clearing `next_fire_at`), so an uncaught throw here would permanently
+  // orphan a one-time row — the same bug class this headroom guard exists to
+  // prevent, just via a sibling trigger. Degrading to the strict-refusal
+  // outcome (fan, never fire) is the conservative choice: if the guard can't
+  // be verified, never risk firing something that might revert.
+  let guard: number;
+  try {
+    const chainId = definition.config.chainId;
+    const client = ctx.runtime.createClient(ctx.runtime.getPactUrl(chainId));
+    const ceiling = await resolveCeiling(ctx.config?.autoGasCeiling, client, chainId);
+    guard =
+      ctx.config?.singleTxGasGuard ??
+      Math.min(maxSimulatedGasFor(ceiling), Math.floor(ceiling * SINGLE_TX_FAN_SAFETY_FRACTION));
+  } catch {
+    return { fired: false };
+  }
   if ((sim.gasUsed ?? 0) > guard) {
     return { fired: false };
   }

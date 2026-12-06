@@ -1113,6 +1113,37 @@ describe("executeCodexTransaction — live block gas limit", () => {
     },
   );
 
+  it(
+    "falls back to AUTO_GAS_CEILING (never throws out) when getBlockGasLimit REJECTS, not just when it resolves an insane value — a real adapter's live call can fail (node down, RPC error, timeout), and resolveCeiling's own documented purpose ('never let a bad/missing adapter result break gas resolution') must cover a rejected promise the identical way it already covers an absent method or an insane resolved value",
+    async () => {
+      const liveRuntime: ChainRuntime = {
+        ...mockRuntime,
+        createClient: vi.fn(() => ({
+          dirtyRead,
+          submit,
+          listen,
+          preflightRead,
+          getBlockGasLimit: vi.fn(async () => {
+            throw new Error("ECONNREFUSED: node unreachable");
+          }),
+        })),
+      };
+
+      const res = await executeCodexTransaction(
+        baseDef({
+          config: { chainId: "0", gasPrice: 10000, gasLimit: 1500, autoGasLimit: true, ttl: 28800 },
+        }),
+        "simulate",
+        { runtime: liveRuntime, resolver: mockResolver },
+      );
+
+      expect(res.ok).toBe(true); // resolved, never rejected/threw
+      const metas = builderCalls.filter((c) => c.method === "setMeta");
+      const firstMeta = metas[0].args[0] as { gasLimit: number };
+      expect(firstMeta.gasLimit).toBe(AUTO_GAS_CEILING);
+    },
+  );
+
   it("falls back to AUTO_GAS_CEILING when ctx.config.autoGasCeiling itself is NaN, never trusting it verbatim", async () => {
     await executeCodexTransaction(
       baseDef({
