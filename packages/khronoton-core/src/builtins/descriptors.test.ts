@@ -120,6 +120,25 @@ describe("standalone built-ins never emit a fragment", () => {
   );
 });
 
+// --- Wave 3 (T6): scan-then-fan engine built-ins (khronoton.*) --------------
+
+describe("khronoton.* built-ins are registered as standalone descriptors with params", () => {
+  it.each(["khronoton.dirty-read", "khronoton.fan", "khronoton.fits"] as const)(
+    "%s exists in BUILTIN_DESCRIPTORS, is kind:'standalone', and has a non-empty params array",
+    (name) => {
+      // Guards the offline JSON-Schema/Markdown docs generator's own input:
+      // a missing/malformed entry here would silently drop one of the three
+      // new built-ins from the generated schema's plannerName enum, even
+      // though the real planner is registered and fully working at runtime.
+      const descriptor = BUILTIN_DESCRIPTORS[name];
+
+      expect(descriptor).toBeDefined();
+      expect(descriptor.kind).toBe("standalone");
+      expect(descriptor.params.length).toBeGreaterThan(0);
+    },
+  );
+});
+
 // --- Wave 2 (T2): composable `toFragment` support ---------------------------
 
 const STOA_AUTONOMIC_LIQUIDPOT = "c:ZNfuj3iZI83n7MUSKGuoXoSxFg1cyMxCzB3szUHVvrI";

@@ -131,19 +131,25 @@ export * from "./store/index.js";
 export * from "./resolvers.js";
 
 // ── StepPlanner registry + the real `ouronet.aqp-evict`/`ouronet.aqp-inject`/
-// `ouronet.aqp-unstall`/`ouronet.stoa-wrap`/`ouronet.stoa-unwrap` planners
+// `ouronet.aqp-unstall`/`ouronet.stoa-wrap`/`ouronet.stoa-unwrap`/
+// `khronoton.dirty-read`/`khronoton.fan`/`khronoton.fits` planners
 // (Phase 4 / Phase 4.1 / Phase 4b: registerStepPlanner/getStepPlanner/
 // StepPlanner/PlannedLeg/PlannerCtx, plus `evictPlanner`/`injectPlanner`/
-// `unstallPlanner`/`stoaWrapPlanner`/`stoaUnwrapPlanner` themselves).
+// `unstallPlanner`/`stoaWrapPlanner`/`stoaUnwrapPlanner`/`dirtyReadPlanner`/
+// `fanPlanner`/`fitsPlanner` themselves).
 // Collision-free: none re-exports anything already barrelled above.
 // Importing `./planners/evict.js`/`./planners/inject.js`/
 // `./planners/unstall.js`/`./planners/stoa-wrap.js`/`./planners/stoa-unwrap.js`
+// plus the three built-ins' own planner files immediately below them
 // here is load-bearing, not cosmetic — their module-eval side effects
 // (`registerStepPlanner("ouronet.aqp-evict", evictPlanner)`,
 // `registerStepPlanner("ouronet.aqp-inject", injectPlanner)`,
 // `registerStepPlanner("ouronet.aqp-unstall", unstallPlanner)`,
-// `registerStepPlanner("ouronet.stoa-wrap", stoaWrapPlanner)`, and
-// `registerStepPlanner("ouronet.stoa-unwrap", stoaUnwrapPlanner)`) are what
+// `registerStepPlanner("ouronet.stoa-wrap", stoaWrapPlanner)`,
+// `registerStepPlanner("ouronet.stoa-unwrap", stoaUnwrapPlanner)`,
+// `registerStepPlanner("khronoton.dirty-read", dirtyReadPlanner)`,
+// `registerStepPlanner("khronoton.fan", fanPlanner)`, and
+// `registerStepPlanner("khronoton.fits", fitsPlanner)`) are what
 // make those planner names resolvable at all for a consumer who imports
 // anything from this package's `/server` entry point.
 export * from "./planners/registry.js";
@@ -152,6 +158,9 @@ export * from "./planners/inject.js";
 export * from "./planners/unstall.js";
 export * from "./planners/stoa-wrap.js";
 export * from "./planners/stoa-unwrap.js";
+export * from "./planners/dirty-read.js";
+export * from "./planners/fan.js";
+export * from "./planners/fits.js";
 
 // ── Server tick (Phase 4: select → claim → fire → record → finalize → audit).
 // `codexCronotonTickOnce` / `processDueManualBatchesOnce` + `TickCtx` + the two
@@ -174,7 +183,7 @@ export * from "./runs-driver.js";
 
 // ── Whole-chain dry-run simulator (the SIMULATE sibling of store/chain.ts's
 // commitChainedCronoton). `simulateChainBody` + its input/result types. Placed
-// AFTER the planner exports above so the 5 built-ins are registered by the time
+// AFTER the planner exports above so the 8 built-ins are registered by the time
 // a consumer imports this barrel and simulates a planner step. Collision-free:
 // it re-exports nothing already barrelled.
 export * from "./chain-simulate.js";

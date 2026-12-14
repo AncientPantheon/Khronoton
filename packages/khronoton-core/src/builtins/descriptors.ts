@@ -212,6 +212,119 @@ export const BUILTIN_DESCRIPTORS: Record<string, BuiltinDescriptor> = {
     },
   },
 
+  // --- scan-then-fan engine built-ins (khronoton.*) ------------------------
+
+  "khronoton.dirty-read": {
+    name: "khronoton.dirty-read",
+    label: "Dirty Read",
+    kind: "standalone",
+    description:
+      "Runs an arbitrary Pact expression at /local (no gas, no signing, no transaction), unwraps Pact's {\"int\":n} integer encoding recursively, and stores the result as this step's yield for later steps to reference via {\"$yield\":\"<name>\"}. Produces zero legs. Requires the step's own yield_as to be set.",
+    params: [
+      {
+        name: "pactCode",
+        label: "Pact Code",
+        type: "string",
+        required: true,
+        help: "The Pact expression to evaluate at /local — read-only, no gas, no signing, no transaction.",
+      },
+      {
+        name: "payload",
+        label: "Payload (JSON object)",
+        type: "string",
+        required: false,
+        help: "Optional env-data object merged into the read request, read back in pactCode via read-string/read-integer/etc. Defaults to {} if omitted.",
+      },
+      {
+        name: "chainId",
+        label: "Chain ID",
+        type: "string",
+        required: false,
+        help: "Overrides the step's own config.chainId for this read only. Defaults to the step's configured chain when omitted.",
+      },
+    ],
+    preview() {
+      return { summary: "Dirty read (no gas, no tx)", entrypoints: ["(caller-supplied)"] };
+    },
+  },
+
+  "khronoton.fan": {
+    name: "khronoton.fan",
+    label: "Fan Out (fixed size)",
+    kind: "standalone",
+    description:
+      "Chunks a bound list into disjoint, fixed-size slices (the last slice may be shorter) and emits one parallel leg per slice for a caller-supplied fed-slice Pact call, each leg's payload carrying its own slice under a configurable key.",
+    params: [
+      {
+        name: "from",
+        label: "Source List",
+        type: "string",
+        required: true,
+        help: "The list to fan out over — typically a {\"$yield\":\"<name>\"} reference to an earlier step's yielded array, already resolved to a real array by the time this planner runs.",
+      },
+      {
+        name: "size",
+        label: "Slice Size",
+        type: "string",
+        required: true,
+        help: "A positive integer — the maximum number of items per emitted leg. The last slice may be shorter.",
+      },
+      {
+        name: "pactCode",
+        label: "Pact Code",
+        type: "string",
+        required: true,
+        help: "The fed-slice Pact call — must read its slice from the payload key named by sliceParamName (default \"slice\"), e.g. via read-list.",
+      },
+      {
+        name: "sliceParamName",
+        label: "Slice Payload Key",
+        type: "string",
+        required: false,
+        help: "The payload key each leg's slice is bound under. Defaults to \"slice\".",
+      },
+      {
+        name: "payload",
+        label: "Fixed Payload (JSON object)",
+        type: "string",
+        required: false,
+        help: "Optional fixed fields merged into every leg's payload alongside its own slice key.",
+      },
+    ],
+    preview() {
+      return { summary: "Fan out into fixed-size slices", entrypoints: ["(caller-supplied)"] };
+    },
+  },
+
+  "khronoton.fits": {
+    name: "khronoton.fits",
+    label: "Fits (try / fallback)",
+    kind: "standalone",
+    description:
+      "Simulates a primary Pact call; if the node rejects it specifically for exceeding the gas ceiling, plans a declared fallback call instead. Any other simulate failure rethrows as a genuine error. Generalises the engine's existing try-one-call-then-another pattern to two arbitrary caller-supplied calls.",
+    params: [
+      {
+        name: "primary",
+        label: "Primary Call (JSON: {pactCode, payload?})",
+        type: "string",
+        required: true,
+        help: "Tried first. If its simulate succeeds, this is the only leg planned.",
+      },
+      {
+        name: "fallback",
+        label: "Fallback Call (JSON: {pactCode, payload?})",
+        type: "string",
+        required: true,
+        help: "Only tried if the primary call's simulate fails specifically for exceeding the gas ceiling. Any other primary failure, or a fallback failure, throws.",
+      },
+    ],
+    preview() {
+      return { summary: "Try primary, fall back on gas refusal", entrypoints: ["(caller-supplied)"] };
+    },
+  },
+
+  // --- composable built-ins --------------------------------------------------
+
   "ouronet.stoa-wrap": {
     name: "ouronet.stoa-wrap",
     label: "Wrap STOA (composable)",

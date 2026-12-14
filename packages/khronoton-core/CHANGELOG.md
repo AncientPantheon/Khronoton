@@ -4,6 +4,74 @@ All notable changes to `@ancientpantheon/khronoton-core`.
 
 The engine's pre-extraction history lives in the AncientHoldings hub, whose inline scheduler ("Cronoton") this package extracts and generalises.
 
+## 0.32.0 — 2026-12-15
+
+**MINOR — three new generic, reusable step-planner built-ins (`khronoton.dirty-read`, `khronoton.fan`, `khronoton.fits`), making "scan off-chain, act on-chain" a first-class engine primitive instead of something each planner hand-rolls. Purely additive: zero schema changes, zero changes to `pure/run-advance.ts`, zero changes to `evict.ts`/`unstall.ts`/`inject.ts`.**
+
+**Motivation (hub-side handoff):** a Pact heavy scan inside a transaction is charged
+against the 2,000,000 block-gas ceiling; the identical scan at `/local` is charged
+against 100,000,000 — effectively free. A real Ouronet vault crossed the transaction
+gas ceiling purely by gaining ~45 users, a fate every on-chain O(n) walk in the system
+shares. Today, every planner that needs "scan off-chain, act on-chain" (`evict.ts`,
+`unstall.ts`, `inject.ts`) hand-rolls its own version of the same shape. These three
+built-ins make it reusable, composed entirely via the engine's EXISTING multi-step +
+yield-carry machinery (`yield_as` / `{"$yield":"<name>"}`) — no new schema, no new
+engine concept.
+
+**`khronoton.dirty-read`** (`src/server/planners/dirty-read.ts`) — runs an arbitrary
+Pact expression at `/local` (no gas, no signing, no transaction) via the existing
+`dirtyReadPlan` helper, recursively unwraps Pact's `{"int":n}` integer encoding via a
+new pure helper (`src/server/pure/unwrap-pact-int.ts`'s `unwrapPactJson`, a
+never-throwing, non-mutating recursive walk), and stores the result as the step's
+yield (`{legs: [], yield: ...}` — the already-shipped zero-legs-plus-yield shape).
+Requires `step.yield_as` to be set; throws before ever touching the chain if it
+isn't, and never swallows a read failure as "nothing to do."
+
+**`khronoton.fan`** (`src/server/planners/fan.ts`) — chunks a bound list (typically a
+`{"$yield":"<name>"}` reference, already resolved to a real array by the engine's
+existing mechanism before this planner runs) into disjoint, FIXED-size slices (the
+last slice may be shorter) and emits one parallel leg per slice for a caller-supplied
+"fed-slice" Pact call, each leg's payload carrying its own slice under a configurable
+key (default `"slice"`). Deliberately plain fixed-size chunking, not the existing
+gas-adaptive `splitPlan` prober `unstall.ts` already uses — a different, already-served
+use case. An empty list produces zero legs, relying on the existing "nothing owed"
+barrier-clearing behavior, unmodified.
+
+**`khronoton.fits`** (`src/server/planners/fits.ts`) — simulates a primary call; on
+the existing gas-refusal signal (`typeof result.gasUsed === "number"`, the same
+convention `attemptSingleTxFirst`/`evictPlanner`/`injectPlanner`/`unstallPlanner`
+already key off), plans a declared fallback call instead; any other simulate failure
+rethrows as a genuine error. Generalises `injectPlanner`'s own existing
+`CC_InjectFinalize`→`CC_Inject` two-tier pattern to two arbitrary caller-supplied
+calls — `inject.ts` itself is untouched.
+
+All three register in `STEP_PLANNERS` exactly like the 5 existing planners and are
+wired into the `/server` barrel (`src/server/index.ts`) plus `BUILTIN_DESCRIPTORS`
+(`src/builtins/descriptors.ts`) for the offline JSON-Schema/Markdown docs generator
+(now reporting 10 planners, up from 7) — the live ChainedBuilder UI needs no changes,
+since it already renders any planner name via a raw-JSON params textarea.
+
+A new end-to-end test (`src/server/planners/khronoton-builtins-integration.test.ts`)
+proves the handoff's own worked example — dirty-read 25 stale users → fan into 3
+slices of ≤12 → the existing, completely unmodified `ouronet.aqp-inject` — drives a
+real `driveRunOnce` call to a `succeeded` run.
+
+Full design writeup: `docs/work/scan-then-fan-builtins/design.md`.
+
+Built TDD across 7 tasks in 3 dependency waves (4 independent implementer passes),
+then reviewed via nectar: independently re-verified zero diff against
+`evict.ts`/`unstall.ts`/`inject.ts`/`store/steps.ts`/`store/chain.ts`/
+`pure/run-advance.ts`, independently hand-traced `unwrapPactJson`'s adversarial cases
+(a 2-key object is correctly never mistaken for Pact's single-key `{int:n}` shape; a
+non-integer `{"int":1.5}` is left unchanged, never thrown), independently confirmed
+the zero-legs-plus-yield path clears the barrier vacuously on every pass (not just
+the first), independently hand-verified `fan`'s chunking arithmetic, and confirmed
+the caller-supplied-`pactCode` surface introduces no new injection risk (payload
+binding stays exclusively via `addData`, never string-concatenation — the same trust
+boundary a `mode:'single'` step's own author-supplied `pact_code` already has). One
+LOW stale doc-comment count (`src/server/index.ts`) found and fixed during review.
+**1754 specs pass** (113 files, run twice for stability).
+
 ## 0.31.0 — 2026-12-07
 
 **MINOR — two real production stranding bugs closed in the chained-run driver (legs stuck `submitted`/`pending` forever under a run that already reports `succeeded`), plus a new reconciliation sweep to heal data already stranded before this shipped.**
