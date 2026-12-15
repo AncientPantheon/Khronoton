@@ -26,6 +26,7 @@ import {
   listRunLegs,
   markLegSubmitted,
   markLegConfirmed,
+  markLegFailed,
   advanceRunStep,
   bumpRunAttempt,
 } from "./store/runs.js";
@@ -1794,13 +1795,23 @@ describe(
 
       await driveRunOnce(runId, NOW, makeCtx());
 
-      // Zero new legs + a still-open, non-unrecoverable leg means
-      // `handleReplanStepInner` makes no real progress this pass, so
-      // `progressed` is correctly `false` and `driveRunOnce`'s own outer
-      // loop stops after this SINGLE pass — not the runaway >20 calls the
-      // counter above exists to catch, which an unconditional `return true`
-      // in the zero-legs branch would have triggered.
-      expect(plannerCallCount).toBe(1);
+      // UPDATED (docs/work/aqp-evict-duplicate-legs/design.md): a newer
+      // upfront guard now intercepts this exact scenario BEFORE the
+      // planner is ever consulted at all — a still-`submitted` leg from
+      // the step's existing generation means `handleReplanStepInner`
+      // defers via `settleNonTerminalStepLegs` immediately, never reaching
+      // the planner call (nor the zero-legs branch below it) this pass at
+      // all. `plannerCallCount` is therefore 0, not 1 — a STRONGER
+      // invariant than this test originally pinned (the planner used to
+      // be called once, harmlessly, before the zero-legs branch's own
+      // barrier check deferred; now it is never called while anything is
+      // still open, closing the live duplicate-leg risk a genuine re-plan
+      // would otherwise have). The polling/no-progress/non-terminal
+      // assertions below still hold, and the >20-call runaway counter
+      // above still stands as a defensive fallback for the ORIGINAL
+      // regression this test was built to catch, should some future
+      // change bypass the upfront guard and fall through to the old path.
+      expect(plannerCallCount).toBe(0);
       const run = getRun(runId, { db })!;
       expect(run.status).not.toBe("succeeded");
       expect(run.status).not.toBe("failed");
@@ -1913,6 +1924,223 @@ describe(
       expect(second.status).not.toBe("succeeded");
       expect(second.status).not.toBe("failed");
       expect(listRunLegs(runId, { db }).find((l) => l.leg_index === 0)!.status).toBe("pending");
+    });
+  },
+);
+
+describe(
+  "driveRunOnce — a genuine re-plan (planner returns NEW legs) must NOT consult the planner while a prior generation still has an open leg (regression: VaultRewardsEvictor production incident — a slow-but-honest 144-leg fan blew its deadline mid-submission, the re-consulted ouronet.aqp-evict planner honestly re-read the still-unmined rewards as claimable, and the engine inserted a SECOND generation for them, duplicating work the original generation's tail still landed — wasted gas + a noisy red transaction, never fund loss, per docs/work/aqp-evict-duplicate-legs/design.md)",
+  () => {
+    /** A planner-mode step whose real registered function the test controls per-call via `impl`, counting calls so a test can assert it was never (or was genuinely) consulted. */
+    function insertControlledReplanStep(impl: () => Promise<{ legs: unknown[] }>): void {
+      registerStepPlanner("rd-test-duplicate-legs-guard", impl as never);
+      insertStep(
+        { codexCronotonId: "cc-1", stepIndex: 0, mode: "planner", plannerName: "rd-test-duplicate-legs-guard" },
+        { db },
+      );
+    }
+
+    /** Forces advanceRun's NEXT call to return `replan-step`, then restores the real implementation — isolates handleReplanStepInner's own upfront guard without needing to drive a full deadline-exceeded flow for every test. */
+    function forceOneReplanStep(): void {
+      vi.spyOn(runAdvanceModule, "advanceRun").mockImplementationOnce(() => [
+        { kind: "replan-step", reason: "test: forced" },
+      ]);
+    }
+
+    it("never calls the planner while the step's existing generation still has a `submitted` (not yet confirmed/failed) leg — no duplicate generation is ever inserted", async () => {
+      let plannerCalls = 0;
+      insertControlledReplanStep(async () => {
+        plannerCalls += 1;
+        // If called, this would "honestly" re-claim the same work — exactly
+        // the production incident's own `evictPlanner` re-read behavior.
+        return { legs: [makePlannedLeg("(duplicate-claim)")] };
+      });
+      const runId = createRun({ codexCronotonId: "cc-1", stepCount: 1 }, { db });
+      insertRunLeg(
+        { runId, stepIndex: 0, legIndex: 0, definitionJson: JSON.stringify(makePlannedLeg("(original-claim)")) },
+        { db },
+      );
+      const legs0 = listRunLegs(runId, { db });
+      markLegSubmitted(legs0[0].id, { requestKey: "RK-STILL-MINING", chainId: "0" }, { db });
+      // Genuinely still in flight — mirrors the real incident's "honest,
+      // slow, not stuck" tail leg exactly.
+
+      pollRequestKeys.mockResolvedValue({}); // never appears in /poll yet — still mining, not lost
+      currentClient = { dirtyRead, submit, listen, pollRequestKeys };
+      forceOneReplanStep();
+
+      await driveRunOnce(runId, NOW, makeCtx());
+
+      expect(plannerCalls).toBe(0); // never consulted — no chance to "honestly" duplicate
+      const legs = listRunLegs(runId, { db });
+      expect(legs).toHaveLength(1); // no second generation ever inserted
+      expect(legs[0].status).toBe("submitted");
+      expect(legs[0].attempt).toBe(0);
+      const run = getRun(runId, { db })!;
+      expect(run.attempt).toBe(0); // never bumped — no replan happened at all
+      expect(run.status).not.toBe("succeeded");
+      expect(run.status).not.toBe("failed");
+    });
+
+    it("DOES call the planner and perform a genuine re-plan once the prior generation's legs actually settle — the guard defers, it never blocks forever", async () => {
+      // Two siblings in generation 0: one already `failed` (the eventual
+      // replan's own real trigger, run-advance.ts step 6's "parallel, a
+      // leg failed, once ALL resolved"), one still `submitted` (genuinely
+      // in flight — the ONLY reason the upfront guard defers at all; a
+      // SINGLE already-settled leg would just let the step advance/fail
+      // outright with nothing left to re-plan, which is why this test
+      // needs two legs, not one).
+      let plannerCalls = 0;
+      insertControlledReplanStep(async () => {
+        plannerCalls += 1;
+        return { legs: [makePlannedLeg("(fresh-claim)")] };
+      });
+      const runId = createRun({ codexCronotonId: "cc-1", stepCount: 1 }, { db });
+      insertRunLeg(
+        { runId, stepIndex: 0, legIndex: 0, definitionJson: JSON.stringify(makePlannedLeg("(already-failed)")) },
+        { db },
+      );
+      insertRunLeg(
+        { runId, stepIndex: 0, legIndex: 1, definitionJson: JSON.stringify(makePlannedLeg("(still-mining)")) },
+        { db },
+      );
+      const legs0 = listRunLegs(runId, { db }).sort((a, b) => a.leg_index - b.leg_index);
+      markLegSubmitted(legs0[0].id, { requestKey: "RK-ALREADY-FAILED", chainId: "0" }, { db });
+      markLegFailed(legs0[0].id, { errorMessage: "chain rejected" }, { db });
+      markLegSubmitted(legs0[1].id, { requestKey: "RK-LANDS-NOW", chainId: "0" }, { db });
+
+      // `driveRunOnce`'s own outer loop keeps iterating within this ONE
+      // call as long as something progresses — so the whole sequence below
+      // happens in a SINGLE call, not two: iteration 1 forces replan-step,
+      // the upfront guard sees leg 1 still `submitted` (not cleared) and
+      // defers via `settleNonTerminalStepLegs` instead of ever calling the
+      // planner, whose poll resolves leg 1 to FAILURE too (not success) —
+      // now BOTH legs are terminal, so the next iteration's REAL
+      // `advanceRun` fires its own step 6 (parallel, a leg failed, all
+      // resolved) — a genuine replan request the guard correctly lets
+      // through this time, since `isStepBarrierCleared` is now true for
+      // the all-failed generation — and the resulting new leg is submitted
+      // + polled to confirmed, all within this same call.
+      pollRequestKeys.mockImplementation(async (keys: string[]) => {
+        const out: Record<string, { result: { status: string; error?: { message: string } } }> = {};
+        for (const k of keys) {
+          out[k] =
+            k === "RK-FRESH"
+              ? { result: { status: "success" } }
+              : { result: { status: "failure", error: { message: "also rejected" } } };
+        }
+        return out;
+      });
+      currentClient = { dirtyRead, submit, listen, pollRequestKeys };
+      submit.mockResolvedValueOnce({ requestKey: "RK-FRESH" }); // the genuine replan's own new leg
+      forceOneReplanStep();
+
+      await driveRunOnce(runId, NOW, makeCtx());
+
+      expect(plannerCalls).toBe(1); // consulted exactly once, only once nothing was left open
+      const legs = listRunLegs(runId, { db }).sort((a, b) => a.leg_index - b.leg_index);
+      expect(legs).toHaveLength(3);
+      expect(legs[0].status).toBe("failed");
+      expect(legs[1].status).toBe("failed"); // settled by the guard's own poll, before any replan
+      const newLeg = legs.find((l) => l.attempt === 1);
+      expect(newLeg).toBeDefined();
+      expect(newLeg!.status).toBe("confirmed");
+      const run = getRun(runId, { db })!;
+      expect(run.attempt).toBe(1); // genuinely bumped, exactly once
+    });
+
+    it("still allows a genuine re-plan triggered by a FAILED leg (steps 5/6's own trigger, where every leg is already terminal by construction) — the guard is a pure no-op for the existing leg-failure scenarios, unaffected by this fix", async () => {
+      // This mirrors the pre-existing "generation-scoped re-plan after a
+      // genuine leg failure" describe block's own first test, but scoped
+      // here specifically to pin that the NEW upfront guard never fires
+      // for a `failed` (not `submitted`/`pending`) prior-generation leg —
+      // `isStepBarrierCleared` already treats `failed` as terminal/
+      // acceptable, so `existingStepLegsBeforePlan.length > 0 &&
+      // !isStepBarrierCleared(...)` is false here by construction.
+      let plannerCalls = 0;
+      insertControlledReplanStep(async () => {
+        plannerCalls += 1;
+        return { legs: [makePlannedLeg("(recovery-claim)")] };
+      });
+      const runId = createRun({ codexCronotonId: "cc-1", stepCount: 1 }, { db });
+      insertRunLeg(
+        { runId, stepIndex: 0, legIndex: 0, definitionJson: JSON.stringify(makePlannedLeg("(failed-claim)")) },
+        { db },
+      );
+      const legs0 = listRunLegs(runId, { db });
+      markLegSubmitted(legs0[0].id, { requestKey: "RK-REVERTS", chainId: "0" }, { db });
+      markLegFailed(legs0[0].id, { errorMessage: "chain rejected" }, { db });
+
+      forceOneReplanStep();
+      await driveRunOnce(runId, NOW, makeCtx());
+
+      expect(plannerCalls).toBe(1); // consulted immediately — the failed leg never blocks this
+      const legs = listRunLegs(runId, { db }).sort((a, b) => a.leg_index - b.leg_index);
+      expect(legs).toHaveLength(2);
+      expect(legs[0].status).toBe("failed");
+      expect(legs[1].attempt).toBe(1);
+      const run = getRun(runId, { db })!;
+      expect(run.attempt).toBe(1);
+    });
+
+    it("scales the new generation's own barrier deadline by how many legs the genuine re-plan actually produced, floored at the step's configured base deadline for a small re-plan", async () => {
+      insertControlledReplanStep(async () => {
+        // 200 legs: 200 * 5000ms (DEFAULT_PER_LEG_SUBMIT_MS) * 2 (default
+        // safety factor) = 2,000,000ms — well past the default 600_000ms
+        // (10-minute) base deadline, exactly the scaling this test pins.
+        return { legs: Array.from({ length: 200 }, (_, i) => makePlannedLeg(`(claim-${i})`)) };
+      });
+      const runId = createRun({ codexCronotonId: "cc-1", stepCount: 1 }, { db });
+      insertRunLeg(
+        { runId, stepIndex: 0, legIndex: 0, definitionJson: JSON.stringify(makePlannedLeg("(failed-claim)")) },
+        { db },
+      );
+      const legs0 = listRunLegs(runId, { db });
+      markLegSubmitted(legs0[0].id, { requestKey: "RK-REVERTS-2", chainId: "0" }, { db });
+      markLegFailed(legs0[0].id, { errorMessage: "chain rejected" }, { db });
+
+      forceOneReplanStep();
+      await driveRunOnce(runId, NOW, makeCtx());
+
+      const run = getRun(runId, { db })!;
+      expect(run!.deadline_at).toBe(new Date(NOW.getTime() + 200 * 5000 * 2).toISOString());
+    });
+
+    it("does NOT scale a small genuine re-plan's deadline beyond the step's configured base — byte-identical to before this fix for the common case", async () => {
+      insertControlledReplanStep(async () => ({ legs: [makePlannedLeg("(claim-0)")] }));
+      const runId = createRun({ codexCronotonId: "cc-1", stepCount: 1 }, { db });
+      insertRunLeg(
+        { runId, stepIndex: 0, legIndex: 0, definitionJson: JSON.stringify(makePlannedLeg("(failed-claim)")) },
+        { db },
+      );
+      const legs0 = listRunLegs(runId, { db });
+      markLegSubmitted(legs0[0].id, { requestKey: "RK-REVERTS-3", chainId: "0" }, { db });
+      markLegFailed(legs0[0].id, { errorMessage: "chain rejected" }, { db });
+
+      forceOneReplanStep();
+      await driveRunOnce(runId, NOW, makeCtx());
+
+      const run = getRun(runId, { db })!;
+      expect(run!.deadline_at).toBe(new Date(NOW.getTime() + RUN_STEP_DEADLINE_MS).toISOString());
+    });
+
+    it("scales a step's FIRST-ENTRY deadline too, when the planner's very first pass already fans out large", async () => {
+      registerStepPlanner(
+        "rd-test-first-entry-fan-deadline",
+        (async () => ({ legs: Array.from({ length: 100 }, (_, i) => makePlannedLeg(`(claim-${i})`)) })) as never,
+      );
+      insertStep(
+        { codexCronotonId: "cc-1", stepIndex: 0, mode: "planner", plannerName: "rd-test-first-entry-fan-deadline" },
+        { db },
+      );
+      const runId = createRun({ codexCronotonId: "cc-1", stepCount: 1 }, { db });
+
+      submit.mockResolvedValue({ requestKey: "RK-FIRST-ENTRY" });
+      await driveRunOnce(runId, NOW, makeCtx());
+
+      const run = getRun(runId, { db })!;
+      // 100 * 5000ms * 2 = 1,000,000ms, past the 600_000ms default base.
+      expect(run!.deadline_at).toBe(new Date(NOW.getTime() + 100 * 5000 * 2).toISOString());
     });
   },
 );

@@ -62,6 +62,7 @@ import { executeCodexTransaction } from "./executor.js";
 import { resolvePlannerFor, normalizePlannerResult } from "./planners/registry.js";
 import { resolveSingleStepPayload } from "./pure/yields.js";
 import { advanceRun, type LegState, type RunAction, type RunPolicy, type RunState } from "./pure/run-advance.js";
+import { estimateStepDeadlineMs } from "./pure/step-deadline.js";
 import type { CodexTxDefinition } from "./types.js";
 
 /**
@@ -95,9 +96,23 @@ export class PlannerNotRegisteredError extends Error {
   }
 }
 
-/** This pass's per-step barrier deadline, `now + (config override ?? the module default)`. */
-function computeStepDeadline(now: Date, ctx: RunsDriverCtx): string {
-  return new Date(now.getTime() + (ctx.config?.runStepDeadlineMs ?? RUN_STEP_DEADLINE_MS)).toISOString();
+/**
+ * This pass's per-step barrier deadline, `now + (config override ?? the
+ * module default)` — optionally scaled by `legCount` via
+ * `pure/step-deadline.ts`'s `estimateStepDeadlineMs` (docs/work/
+ * aqp-evict-duplicate-legs/design.md's secondary fix) when the caller
+ * already knows how many legs THIS generation actually has (a genuine
+ * re-plan or a step's first entry, both AFTER the planner has returned).
+ * Omitted (the two call sites that can't know a legCount yet —
+ * `handleAdvanceStep`'s move to a brand-new, not-yet-planned step, and a
+ * `mode:'single'` step's always-exactly-1-leg deadline) is byte-identical
+ * to before this parameter existed.
+ */
+function computeStepDeadline(now: Date, ctx: RunsDriverCtx, legCount?: number): string {
+  const baseDeadlineMs = ctx.config?.runStepDeadlineMs ?? RUN_STEP_DEADLINE_MS;
+  const deadlineMs =
+    legCount === undefined ? baseDeadlineMs : estimateStepDeadlineMs({ legCount, baseDeadlineMs });
+  return new Date(now.getTime() + deadlineMs).toISOString();
 }
 
 /**
@@ -335,7 +350,14 @@ function handleAdvanceStep(run: CodexCronotonRunRow, now: Date, ctx: RunsDriverC
  * genuine re-plan after a leg failure (`replanOrFail`, prior legs for this
  * step already exist). The `isReplan` check below distinguishes them: a
  * `mode: 'planner'` step looks its `planner_name` up in Phase 4's
- * `StepPlanner` registry and calls it to produce this pass's legs. Zero legs
+ * `StepPlanner` registry and calls it to produce this pass's legs — UNLESS
+ * this step already has an open (`pending`/`submitted`) leg from any prior
+ * generation, in which case the planner is never called at all this pass;
+ * see the `existingStepLegsBeforePlan`/`isStepBarrierCleared` guard below
+ * (docs/work/aqp-evict-duplicate-legs/design.md), which exists to stop a
+ * genuine re-plan from re-deriving and inserting a second generation of
+ * legs for rewards a still-in-flight first generation hasn't finished
+ * submitting yet. Zero legs
  * does NOT mean "treat this like a cleared barrier" — a review finding
  * (docs/work/zero-legs-replan-strands-legs/design.md) caught an earlier
  * version doing exactly that and stranding a step's own still-`submitted`
@@ -546,6 +568,44 @@ async function handleReplanStepInner(
   ctx: RunsDriverCtx,
 ): Promise<boolean> {
   if (step.mode === "planner") {
+    // CRITICAL, cross-phase-review-found fix (docs/work/
+    // aqp-evict-duplicate-legs/design.md): never ask the planner to
+    // re-derive its plan while this step already has legs AND they are
+    // not ALL terminal yet (`isStepBarrierCleared`, shipped in 0.31.0's
+    // stranding fix). A planner like `ouronet.aqp-evict` re-reads LIVE
+    // on-chain state on every call — if a prior generation's tail is
+    // still `submitted` (honestly mining, NOT stuck), that live read
+    // still sees the claim as outstanding and "honestly" returns it
+    // again, producing a DUPLICATE leg once the original lands too (the
+    // original confirms; the duplicate's own on-chain idempotency guard
+    // then aborts it, e.g. AQP-EVCT's "Nothing to evict" — wasted gas and
+    // a noisy red transaction, confirmed in production on
+    // `VaultRewardsEvictor`). The ONLY trigger that can reach a genuine
+    // re-plan with something still `pending`/`submitted` is the
+    // deadline-exceeded path (`pure/run-advance.ts` step 4) — a
+    // leg-failure-triggered re-plan (steps 5/6) only ever fires once
+    // every leg has ALREADY reached a terminal status, so this guard is a
+    // pure no-op for every leg-failure scenario (confirmed by the
+    // existing "generation-scoped re-plan after a genuine leg failure"
+    // and "unstall fans out, one batch fails" tests, both unaffected).
+    // Falling back to `settleNonTerminalStepLegs` here — submit any
+    // current-generation `pending` leg, poll every `submitted` leg of any
+    // generation, TTL-fail the run outright if something is genuinely
+    // lost — defers the actual re-plan to a LATER pass, once this
+    // generation has fully settled and a fresh planner read can never
+    // again "honestly" re-claim anything still outstanding. This makes
+    // the zero-new-legs branch's own barrier check below provably
+    // always-true by the time it's reached (the planner is never called
+    // unless the barrier was already clear, or the step has no legs
+    // yet) — kept in place anyway, UNCHANGED, as a defensive invariant
+    // assertion rather than removed, so a future change to THIS guard
+    // can't silently reopen the original 0.31.0 stranding bug without
+    // ALSO tripping that still-live second check.
+    const existingStepLegsBeforePlan = allRunLegs.filter((l) => l.step_index === run.step_index);
+    if (existingStepLegsBeforePlan.length > 0 && !isStepBarrierCleared(existingStepLegsBeforePlan)) {
+      return settleNonTerminalStepLegs(run, step, existingStepLegsBeforePlan, now, ctx);
+    }
+
     // Resolve any `{"$yield": "<name>"}` placeholder in this step's
     // `planner_params_json` against the run's yield pool BEFORE the planner
     // ever runs — a step with no `$yield` references anywhere resolves
@@ -582,11 +642,20 @@ async function handleReplanStepInner(
         );
       }
 
+      // NOTE: thanks to the upfront guard above (docs/work/
+      // aqp-evict-duplicate-legs/design.md), this check is now PROVABLY
+      // always `true` by the time it's reached: `existingStepLegsBeforePlan`
+      // and `existingStepLegs` are the identical set (nothing mutates run
+      // legs between them — the planner call in between is a pure read on
+      // OUR side), so reaching this line means the upfront guard either
+      // saw an empty set or already confirmed the barrier was cleared.
+      // Kept as a live, unchanged defensive invariant assertion rather
+      // than removed — see the upfront guard's own doc comment for why.
       const existingStepLegs = allRunLegs.filter((l) => l.step_index === run.step_index);
       if (isStepBarrierCleared(existingStepLegs)) {
         // Either genuinely zero legs ever (nothing owed from the start),
         // or every leg this step ever produced, across every generation,
-        // has already confirmed.
+        // has already confirmed or failed.
         return handleAdvanceStep(run, now, ctx);
       }
 
@@ -647,8 +716,15 @@ async function handleReplanStepInner(
       // bump on every re-plan and turn `maxReplanAttempts` into dead config
       // (an infinite retry loop with no error ever surfacing) — see
       // `store/runs.ts`'s `touchRunDeadline` doc and design.md §A.
+      //
+      // `legs.length` scales this NEW generation's own deadline (docs/work/
+      // aqp-evict-duplicate-legs/design.md's secondary fix) — a small
+      // re-plan is byte-identical to before (scaling floors at the base
+      // deadline), but a large one gets a deadline sized to its own
+      // measured submission cost, reducing how often the upfront
+      // duplicate-prevention guard above needs to defer at all.
       bumpRunAttempt(run.id, { db: ctx.db });
-      touchRunDeadline(run.id, computeStepDeadline(now, ctx), { db: ctx.db });
+      touchRunDeadline(run.id, computeStepDeadline(now, ctx, legs.length), { db: ctx.db });
     }
 
     if (normalized.yield !== undefined && step.yield_as) {
@@ -663,12 +739,19 @@ async function handleReplanStepInner(
 
     if (!isReplan) {
       // First entry (no legs existed yet) — byte-identical in final effect
-      // to before: stamp this step's first deadline (and the no-op
-      // `attempt = 0` reset `advanceRunStep` always performs, matching the
-      // `attempt: 0` every leg above was just inserted with).
+      // to before for a small/non-fanning step: stamp this step's first
+      // deadline (and the no-op `attempt = 0` reset `advanceRunStep` always
+      // performs, matching the `attempt: 0` every leg above was just
+      // inserted with), now ALSO scaled by `legs.length` for the exact
+      // same reason the genuine-re-plan branch above is — a step's very
+      // first fan-out can be just as large as a later one.
       advanceRunStep(
         run.id,
-        { fromStepIndex: run.step_index, toStepIndex: run.step_index, deadlineAt: computeStepDeadline(now, ctx) },
+        {
+          fromStepIndex: run.step_index,
+          toStepIndex: run.step_index,
+          deadlineAt: computeStepDeadline(now, ctx, legs.length),
+        },
         { db: ctx.db },
       );
     }
