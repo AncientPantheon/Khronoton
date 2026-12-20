@@ -130,6 +130,7 @@ export {
   insertRunLeg,
   claimLegForSubmit,
   releaseLegClaim,
+  releaseExpiredLegClaims,
   markLegSubmitted,
   markLegConfirmed,
   markLegFailed,

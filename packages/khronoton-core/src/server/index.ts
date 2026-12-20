@@ -69,6 +69,7 @@ export {
   MANUAL_BATCH_INTERVAL_SECONDS,
   RUN_STEP_DEADLINE_MS,
   DEFAULT_MAX_REPLAN_ATTEMPTS,
+  CLAIM_LEASE_MS,
 } from "./seams.js";
 
 // ── Pure helpers (T1.3 / T1.5) ───────────────────────────────────────────────

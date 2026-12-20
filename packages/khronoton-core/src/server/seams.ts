@@ -306,6 +306,8 @@ export interface Config {
   manualBatch: { min: number; max: number; intervalSeconds: number };
   runStepDeadlineMs?: number;
   maxReplanAttempts?: number;
+  /** See {@link CLAIM_LEASE_MS}. */
+  claimLeaseMs?: number;
 }
 
 /** Default tick cadence (30s) — {@link Config.tickIntervalMs}. */
@@ -354,3 +356,34 @@ export const MANUAL_BATCH_INTERVAL_SECONDS = 60;
 export const RUN_STEP_DEADLINE_MS = 600_000;
 /** Default max replan attempts — {@link Config.maxReplanAttempts}. */
 export const DEFAULT_MAX_REPLAN_ATTEMPTS = 3;
+/**
+ * Default stale leg-claim lease (60s) — {@link Config.claimLeaseMs}. A
+ * `claimLegForSubmit` claim held longer than this is assumed abandoned by a
+ * crashed/restarted process (see docs/work/khronoton-stale-claim-recovery/
+ * design.md) and is freed by `store/runs.ts`'s `releaseExpiredLegClaims`.
+ * Well above a single `submit` round-trip's own worst-case estimate (~15s,
+ * the originating handoff's own figure — NOT the same number as
+ * `pure/step-deadline.ts`'s measured `DEFAULT_PER_LEG_SUBMIT_MS` (5s), a
+ * different, already-corrected stale citation this comment used to repeat),
+ * well below {@link RUN_STEP_DEADLINE_MS}.
+ *
+ * KNOWN, ACCEPTED RESIDUAL RISK (review-caught, not theoretical): nothing on
+ * the real `submit` RPC path (`executor.ts`) bounds how long a GENUINELY
+ * in-flight (not crashed) call can take — unlike `listen`, which has an
+ * explicit timeout, `submit` has none. A call that is merely SLOWER than
+ * this lease, not dead, can have its claim freed and re-claimed by a
+ * different caller while its own real network request is still outstanding.
+ * `store/runs.ts`'s `markLegSubmitted`/`releaseLegClaim` both now require a
+ * fencing token (the exact `claimed_at` the caller's own `claimLegForSubmit`
+ * won) specifically so that a stale caller finally resolving AFTER losing
+ * its claim this way can never corrupt the new claimant's own state — but
+ * the fence cannot stop the stale caller's own real submit from having
+ * already reached the chain; it only prevents our OWN bookkeeping from
+ * recording the wrong one. Closing that fully would mean bounding every
+ * `submit` call with its own timeout (mirroring `listen`'s), a separate,
+ * larger change this fix deliberately does not make — the backstop for the
+ * resulting rare double-send is the SAME Pact-contract-level idempotency
+ * guard this package already relies on for the structurally identical risk
+ * in docs/work/aqp-evict-duplicate-legs/design.md.
+ */
+export const CLAIM_LEASE_MS = 60_000;

@@ -20,6 +20,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { installSchema } from "./schema.js";
 import { insertStep } from "./store/steps.js";
 import {
+  claimLegForSubmit,
   createRun,
   getRun,
   insertRunLeg,
@@ -29,13 +30,14 @@ import {
   markLegFailed,
   advanceRunStep,
   bumpRunAttempt,
+  releaseExpiredLegClaims,
 } from "./store/runs.js";
-import { RunLegAlreadyExistsError } from "./store/errors.js";
+import { LegAlreadySubmittedError, RunAlreadyInFlightError, RunLegAlreadyExistsError } from "./store/errors.js";
 import { getYieldPool, upsertYield } from "./store/yields.js";
 import { YieldNotFoundError } from "./pure/yields.js";
 import * as executorModule from "./executor.js";
 import * as runAdvanceModule from "./pure/run-advance.js";
-import { RUN_STEP_DEADLINE_MS } from "./seams.js";
+import { CLAIM_LEASE_MS, RUN_STEP_DEADLINE_MS } from "./seams.js";
 import type { ChainClient, ChainRuntime, KeyResolver, OnAudit } from "./seams.js";
 
 import {
@@ -2219,6 +2221,256 @@ describe(
       await driveRunOnce(runId, NOW, makeCtx());
 
       expect(getRun(runId, { db })!.status).toBe("succeeded");
+    });
+  },
+);
+
+describe(
+  "stale leg-claim recovery (docs/work/khronoton-stale-claim-recovery/design.md) — a process crash strictly between a won claim and markLegSubmitted/releaseLegClaim must not permanently wedge the run",
+  () => {
+    /** Simulates the crash window: claims the leg (exactly like `handleSubmitLeg` does just before the real network call) but never follows up with `markLegSubmitted`/`releaseLegClaim` — leaving `status='pending'`, `claimed_at` set, long enough ago to be past `CLAIM_LEASE_MS`. */
+    function simulateCrashedClaim(legId: string): void {
+      claimLegForSubmit(legId, new Date(NOW.getTime() - CLAIM_LEASE_MS - 1_000).toISOString(), { db });
+    }
+
+    it("reclaims an expired claim on a parallel step's last open leg and re-submits it — the barrier clears and the run advances, with no replan and no duplicate leg (handoff scenario 1: deadline NOT yet exceeded)", async () => {
+      let plannerCalls = 0;
+      registerStepPlanner("rd-test-stale-claim-recovery-1", async () => {
+        plannerCalls += 1;
+        return { legs: [] };
+      });
+      insertStep(
+        { codexCronotonId: "cc-1", stepIndex: 0, mode: "planner", plannerName: "rd-test-stale-claim-recovery-1" },
+        { db },
+      );
+      const runId = createRun({ codexCronotonId: "cc-1", stepCount: 1 }, { db }); // no deadline set — never exceeded
+      insertRunLeg(
+        { runId, stepIndex: 0, legIndex: 0, definitionJson: JSON.stringify(makePlannedLeg("(already-confirmed)")) },
+        { db },
+      );
+      const staleLegId = insertRunLeg(
+        { runId, stepIndex: 0, legIndex: 1, definitionJson: JSON.stringify(makePlannedLeg("(crashed-mid-claim)")) },
+        { db },
+      );
+      const legs0 = listRunLegs(runId, { db }).sort((a, b) => a.leg_index - b.leg_index);
+      markLegSubmitted(legs0[0].id, { requestKey: "RK-ALREADY", chainId: "0" }, { db });
+      markLegConfirmed(legs0[0].id, { db });
+      simulateCrashedClaim(staleLegId);
+
+      submit.mockResolvedValueOnce({ requestKey: "RK-RECLAIMED-1" });
+      pollRequestKeys.mockResolvedValue({ "RK-RECLAIMED-1": { result: { status: "success" } } });
+      currentClient = { dirtyRead, submit, listen, pollRequestKeys };
+
+      await driveRunOnce(runId, NOW, makeCtx());
+
+      expect(plannerCalls).toBe(0); // never re-consulted — the leg resubmits via the normal submit-leg path
+      const legs = listRunLegs(runId, { db });
+      expect(legs).toHaveLength(2); // no duplicate/second generation ever inserted
+      expect(legs.find((l) => l.id === staleLegId)!.status).toBe("confirmed");
+      expect(getRun(runId, { db })!.status).toBe("succeeded");
+    });
+
+    it("recovers the same way even when the step's barrier deadline has ALREADY passed at reclaim time — the existing aqp-evict-duplicate-legs guard defers to settleNonTerminalStepLegs, which resubmits the freshly-reclaimed leg without ever consulting the planner (handoff scenario 2, planner-mode)", async () => {
+      let plannerCalls = 0;
+      registerStepPlanner("rd-test-stale-claim-recovery-2", async () => {
+        plannerCalls += 1;
+        return { legs: [makePlannedLeg("(would-be-duplicate)")] };
+      });
+      insertStep(
+        { codexCronotonId: "cc-1", stepIndex: 0, mode: "planner", plannerName: "rd-test-stale-claim-recovery-2" },
+        { db },
+      );
+      const runId = createRun(
+        { codexCronotonId: "cc-1", stepCount: 1, deadlineAt: new Date(NOW.getTime() - 1_000).toISOString() },
+        { db },
+      ); // deadline already 1s in the past
+      insertRunLeg(
+        { runId, stepIndex: 0, legIndex: 0, definitionJson: JSON.stringify(makePlannedLeg("(already-confirmed)")) },
+        { db },
+      );
+      const staleLegId = insertRunLeg(
+        { runId, stepIndex: 0, legIndex: 1, definitionJson: JSON.stringify(makePlannedLeg("(crashed-mid-claim)")) },
+        { db },
+      );
+      const legs0 = listRunLegs(runId, { db }).sort((a, b) => a.leg_index - b.leg_index);
+      markLegSubmitted(legs0[0].id, { requestKey: "RK-ALREADY-2", chainId: "0" }, { db });
+      markLegConfirmed(legs0[0].id, { db });
+      simulateCrashedClaim(staleLegId);
+
+      submit.mockResolvedValueOnce({ requestKey: "RK-RECLAIMED-2" });
+      pollRequestKeys.mockResolvedValue({ "RK-RECLAIMED-2": { result: { status: "success" } } });
+      currentClient = { dirtyRead, submit, listen, pollRequestKeys };
+
+      await driveRunOnce(runId, NOW, makeCtx());
+
+      expect(plannerCalls).toBe(0); // the upfront re-plan guard defers — the planner is never reached
+      const legs = listRunLegs(runId, { db });
+      expect(legs).toHaveLength(2); // no duplicate generation
+      expect(legs.find((l) => l.id === staleLegId)!.status).toBe("confirmed");
+      const run = getRun(runId, { db })!;
+      expect(run.status).toBe("succeeded");
+      expect(run.attempt).toBe(0); // never bumped — no replan happened at all
+    });
+
+    it("grants a `mode:'single'` step's one-and-only leg a short grace window when its stale claim is freed exactly as the deadline has already passed — it resubmits and succeeds instead of being failed outright for an operational artifact (handoff scenario 2, single-mode)", async () => {
+      insertSingleStep("cc-1", 0);
+      const runId = createRun(
+        { codexCronotonId: "cc-1", stepCount: 1, deadlineAt: new Date(NOW.getTime() - 5_000).toISOString() },
+        { db },
+      ); // deadline already 5s in the past
+      const legId = insertRunLeg(
+        { runId, stepIndex: 0, legIndex: 0, definitionJson: JSON.stringify(makePlannedLeg("(reclaimed-single)")) },
+        { db },
+      );
+      simulateCrashedClaim(legId);
+
+      submit.mockResolvedValueOnce({ requestKey: "RK-SINGLE-RECLAIMED" });
+      pollRequestKeys.mockResolvedValue({ "RK-SINGLE-RECLAIMED": { result: { status: "success" } } });
+      currentClient = { dirtyRead, submit, listen, pollRequestKeys };
+
+      await driveRunOnce(runId, NOW, makeCtx());
+
+      const run = getRun(runId, { db })!;
+      expect(run.status).toBe("succeeded"); // NOT failed — the grace window gave it a real chance
+      expect(listRunLegs(runId, { db })[0].status).toBe("confirmed");
+    });
+
+    it("does NOT grant any grace window when the leg's deadline passed for a reason OTHER than a stale claim — a mode:'single' step with a genuinely abandoned (never-claimed) pending leg still fails outright, exactly as before this fix", async () => {
+      insertSingleStep("cc-1", 0);
+      const runId = createRun(
+        { codexCronotonId: "cc-1", stepCount: 1, deadlineAt: new Date(NOW.getTime() - 5_000).toISOString() },
+        { db },
+      );
+      insertRunLeg(
+        { runId, stepIndex: 0, legIndex: 0, definitionJson: JSON.stringify(makePlannedLeg("(never-claimed)")) },
+        { db },
+      ); // pending, claimed_at never set — not the stale-claim scenario at all
+
+      await driveRunOnce(runId, NOW, makeCtx());
+
+      expect(getRun(runId, { db })!.status).toBe("failed"); // unchanged pre-existing behavior
+      expect(submit).not.toHaveBeenCalled();
+    });
+
+    it("leaves a claim younger than the lease completely untouched — a genuinely in-flight concurrent submit is never preempted", async () => {
+      insertSingleStep("cc-1", 0);
+      const runId = createRun({ codexCronotonId: "cc-1", stepCount: 1 }, { db });
+      const legId = insertRunLeg(
+        { runId, stepIndex: 0, legIndex: 0, definitionJson: JSON.stringify(makePlannedLeg("(still-in-flight)")) },
+        { db },
+      );
+      const recentClaim = new Date(NOW.getTime() - 5_000).toISOString(); // 5s ago, well within the 60s lease
+      claimLegForSubmit(legId, recentClaim, { db });
+
+      await driveRunOnce(runId, NOW, makeCtx());
+
+      expect(submit).not.toHaveBeenCalled(); // claim held — no second submit attempt this pass
+      expect(listRunLegs(runId, { db })[0].claimed_at).toBe(recentClaim);
+    });
+
+    it("fencing closes the real race a reviewer flagged: a merely-SLOW (not crashed) submit, reclaimed and resubmitted by a different caller before the slow one finally resolves, can never clobber the new claimant's own recorded submission", async () => {
+      insertSingleStep("cc-1", 0);
+      const runId = createRun({ codexCronotonId: "cc-1", stepCount: 1 }, { db });
+      const legId = insertRunLeg(
+        { runId, stepIndex: 0, legIndex: 0, definitionJson: JSON.stringify(makePlannedLeg("(racing-leg)")) },
+        { db },
+      );
+
+      // The ORIGINAL caller's own submit is slow — it never resolves until
+      // the test says so, simulating a real in-flight network round-trip
+      // rather than a crash.
+      let resolveStaleSubmit!: (v: { requestKey: string }) => void;
+      submit.mockImplementationOnce(
+        () => new Promise<{ requestKey: string }>((resolve) => (resolveStaleSubmit = resolve)),
+      );
+      currentClient = { dirtyRead, submit, listen, pollRequestKeys };
+
+      const driveRunOncePromise = driveRunOnce(runId, NOW, makeCtx());
+      // `driveRunOnce` is now suspended awaiting the stale submit above —
+      // its own `claimLegForSubmit` call ran synchronously BEFORE that
+      // await point, so the claim at `NOW` is already committed. Pump the
+      // microtask queue until `submit` has actually been invoked (signing
+      // itself awaits `universalSignTransaction` first), so `resolveStaleSubmit`
+      // is guaranteed to be assigned before we use it below.
+      for (let i = 0; i < 20 && submit.mock.calls.length === 0; i++) {
+        await Promise.resolve();
+      }
+      expect(submit).toHaveBeenCalledTimes(1);
+
+      // Simulate what a LATER driveRunOnce pass (a genuinely different
+      // caller) does once the lease expires: free the stale claim, then
+      // RE-CLAIM it — but its OWN submit is also still in flight, so
+      // `status` stays genuinely 'pending' for now. This is the dangerous
+      // ordering: if the stale caller's write below landed while `status`
+      // were ALREADY 'submitted', the pre-existing (pre-fencing)
+      // `WHERE status = 'pending'` guard alone would already reject it,
+      // proving nothing new about the fencing check specifically.
+      const laterNow = new Date(NOW.getTime() + CLAIM_LEASE_MS + 1_000);
+      releaseExpiredLegClaims({ leaseMs: CLAIM_LEASE_MS, now: laterNow.toISOString(), runId }, { db: db });
+      claimLegForSubmit(legId, laterNow.toISOString(), { db });
+      expect(listRunLegs(runId, { db })[0].status).toBe("pending"); // still pending — new claimant hasn't submitted yet
+
+      // NOW the original (stale) caller's own real network call finally
+      // resolves — its submit genuinely reached the chain, it just took a
+      // very long time to tell us. `status` is STILL 'pending' at this
+      // exact instant, under the NEW claimant's token — only the fencing
+      // check (not the status check) can catch what happens next.
+      resolveStaleSubmit({ requestKey: "RK-STALE-CALLER" });
+
+      // The stale caller's own `markLegSubmitted` call is fenced out —
+      // surfaces as a thrown error for THIS pass (matching this function's
+      // own documented "stopping... once an action throws" contract; a real
+      // host sees this isolated per-run, e.g. via `advanceInFlightRunsOnce`'s
+      // `erroredIds`), but critically does NOT corrupt the new claimant's
+      // still-pending, still-claimed row.
+      await expect(driveRunOncePromise).rejects.toThrow(LegAlreadySubmittedError);
+
+      const midLeg = listRunLegs(runId, { db })[0];
+      expect(midLeg.status).toBe("pending"); // untouched by the stale caller
+      expect(midLeg.claimed_at).toBe(laterNow.toISOString()); // still the new claimant's own token
+      expect(midLeg.request_key).toBeNull();
+
+      // The new claimant's OWN submit now also resolves, completely
+      // normally — its legitimate claim was never disturbed.
+      markLegSubmitted(
+        legId,
+        { requestKey: "RK-NEW-CLAIMANT", chainId: "0", claimedAt: laterNow.toISOString() },
+        { db },
+      );
+
+      const [leg] = listRunLegs(runId, { db });
+      expect(leg.request_key).toBe("RK-NEW-CLAIMANT"); // never overwritten by the stale caller
+      expect(leg.status).toBe("submitted");
+    });
+
+    it("a run wedged by a stale claim does not permanently suppress its cronoton's self-block: blocked while wedged, but a new run for the SAME cronoton can be created again once the reclaimed leg resolves and the run reaches a terminal status (handoff scenario 3)", async () => {
+      insertSingleStep("cc-1", 0);
+      const runId = createRun(
+        { codexCronotonId: "cc-1", stepCount: 1, deadlineAt: new Date(NOW.getTime() - 5_000).toISOString() },
+        { db },
+      );
+      const legId = insertRunLeg(
+        { runId, stepIndex: 0, legIndex: 0, definitionJson: JSON.stringify(makePlannedLeg("(wedged)")) },
+        { db },
+      );
+      simulateCrashedClaim(legId);
+
+      // While wedged (before this driveRunOnce call fixes anything), the
+      // self-block partial unique index already blocks a second run of the
+      // same cronoton — this is the "silently suppresses the cronoton's next
+      // fire" symptom from the handoff, confirmed directly rather than assumed.
+      expect(() => createRun({ codexCronotonId: "cc-1", stepCount: 1 }, { db })).toThrow(
+        RunAlreadyInFlightError,
+      );
+
+      submit.mockResolvedValueOnce({ requestKey: "RK-UNWEDGED" });
+      pollRequestKeys.mockResolvedValue({ "RK-UNWEDGED": { result: { status: "success" } } });
+      currentClient = { dirtyRead, submit, listen, pollRequestKeys };
+      await driveRunOnce(runId, NOW, makeCtx());
+
+      expect(getRun(runId, { db })!.status).toBe("succeeded");
+      // Self-block cleared — a fresh run for the SAME cronoton is no longer blocked.
+      expect(() => createRun({ codexCronotonId: "cc-1", stepCount: 1 }, { db })).not.toThrow();
     });
   },
 );

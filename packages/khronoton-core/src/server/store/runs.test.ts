@@ -36,6 +36,7 @@ import {
   markLegFailed,
   markLegSubmitted,
   markRunTerminal,
+  releaseExpiredLegClaims,
   releaseLegClaim,
   touchRunDeadline,
 } from "./runs.js";
@@ -256,7 +257,7 @@ describe("claimLegForSubmit / releaseLegClaim — the real claim-before-submit s
     const legId = insertRunLeg({ runId, stepIndex: 0, legIndex: 0, definitionJson: "{}" }, { db });
     claimLegForSubmit(legId, "2026-01-01T00:00:00.000Z", { db });
 
-    releaseLegClaim(legId, { db });
+    releaseLegClaim(legId, "2026-01-01T00:00:00.000Z", { db });
     const reclaimed = claimLegForSubmit(legId, "2026-01-01T00:00:05.000Z", { db });
 
     expect(reclaimed).toBe(true);
@@ -272,6 +273,159 @@ describe("claimLegForSubmit / releaseLegClaim — the real claim-before-submit s
     const claimed = claimLegForSubmit(legId, "2026-01-01T00:00:00.000Z", { db });
 
     expect(claimed).toBe(false);
+  });
+});
+
+describe("releaseLegClaim / markLegSubmitted fencing — closes the race releaseExpiredLegClaims reopens (docs/work/khronoton-stale-claim-recovery/design.md)", () => {
+  it("releaseLegClaim with a STALE token is a no-op — it must never wipe out a DIFFERENT, currently-live claimant's own claim", () => {
+    const runId = createRun({ codexCronotonId: "cc-1", stepCount: 3 }, { db });
+    const legId = insertRunLeg({ runId, stepIndex: 0, legIndex: 0, definitionJson: "{}" }, { db });
+    claimLegForSubmit(legId, "2026-01-01T00:00:00.000Z", { db }); // the original (slow) caller's claim
+    // The lease sweep frees it, and a genuinely DIFFERENT caller re-claims:
+    releaseExpiredLegClaims({ leaseMs: 0, now: "2026-01-01T00:01:00.000Z" }, { db });
+    claimLegForSubmit(legId, "2026-01-01T00:01:00.000Z", { db }); // the new claimant's own token
+
+    // The ORIGINAL (stale) caller's submit now finally resolves as a
+    // failure and tries to release ITS OWN (now-stale) token.
+    releaseLegClaim(legId, "2026-01-01T00:00:00.000Z", { db });
+
+    // The new claimant's claim must be completely untouched.
+    const [leg] = listRunLegs(runId, { db });
+    expect(leg.claimed_at).toBe("2026-01-01T00:01:00.000Z");
+  });
+
+  it("markLegSubmitted with a STALE claimedAt token throws LegAlreadySubmittedError even while status is STILL 'pending' (the new claimant has only re-claimed, not yet submitted) — the fencing check, not merely the pre-existing status check, is what rejects it", () => {
+    const runId = createRun({ codexCronotonId: "cc-1", stepCount: 3 }, { db });
+    const legId = insertRunLeg({ runId, stepIndex: 0, legIndex: 0, definitionJson: "{}" }, { db });
+    claimLegForSubmit(legId, "2026-01-01T00:00:00.000Z", { db }); // the original (slow) caller's claim
+    releaseExpiredLegClaims({ leaseMs: 0, now: "2026-01-01T00:01:00.000Z" }, { db });
+    claimLegForSubmit(legId, "2026-01-01T00:01:00.000Z", { db }); // the new claimant's own token
+    // The new claimant has only RE-CLAIMED so far — its own submit is still
+    // in flight too. `status` is STILL 'pending' at this exact instant, so
+    // the pre-existing `WHERE status = 'pending'` guard alone would NOT
+    // reject what comes next — only the fencing check can.
+
+    // The ORIGINAL (stale) caller's submit now finally resolves (its OWN
+    // real on-chain transaction, already fired, out of this engine's
+    // control) and tries to record ITS OWN stale token's result, while the
+    // row is still genuinely 'pending' under the NEW claimant's token.
+    expect(() =>
+      markLegSubmitted(legId, { requestKey: "RK-STALE", chainId: "0", claimedAt: "2026-01-01T00:00:00.000Z" }, { db }),
+    ).toThrow(LegAlreadySubmittedError);
+
+    // The row is untouched — still pending, still under the new claimant's
+    // own claim, free for the new claimant's OWN (not-yet-arrived) submit
+    // result to land normally.
+    const [leg] = listRunLegs(runId, { db });
+    expect(leg.status).toBe("pending");
+    expect(leg.claimed_at).toBe("2026-01-01T00:01:00.000Z");
+    expect(leg.request_key).toBeNull();
+
+    // And the new claimant's OWN eventual write still succeeds normally.
+    markLegSubmitted(legId, { requestKey: "RK-NEW", chainId: "0", claimedAt: "2026-01-01T00:01:00.000Z" }, { db });
+    const [leg2] = listRunLegs(runId, { db });
+    expect(leg2.status).toBe("submitted");
+    expect(leg2.request_key).toBe("RK-NEW");
+  });
+
+  it("markLegSubmitted with NO claimedAt given (the pre-fencing call shape) behaves byte-identical to before — every existing fixture-setup call site is unaffected", () => {
+    const runId = createRun({ codexCronotonId: "cc-1", stepCount: 3 }, { db });
+    const legId = insertRunLeg({ runId, stepIndex: 0, legIndex: 0, definitionJson: "{}" }, { db });
+    // No claimLegForSubmit call at all — plain fixture setup, as dozens of
+    // existing tests already do.
+    markLegSubmitted(legId, { requestKey: "abc", chainId: "0" }, { db });
+
+    const [leg] = listRunLegs(runId, { db });
+    expect(leg.status).toBe("submitted");
+    expect(leg.request_key).toBe("abc");
+  });
+});
+
+describe("releaseExpiredLegClaims — the stale-claim lease sweep (docs/work/khronoton-stale-claim-recovery/design.md)", () => {
+  it("frees a claim older than the lease, making the leg claimable again", () => {
+    const runId = createRun({ codexCronotonId: "cc-1", stepCount: 3 }, { db });
+    const legId = insertRunLeg({ runId, stepIndex: 0, legIndex: 0, definitionJson: "{}" }, { db });
+    claimLegForSubmit(legId, "2026-01-01T00:00:00.000Z", { db });
+
+    const releasedCount = releaseExpiredLegClaims(
+      { leaseMs: 60_000, now: "2026-01-01T00:01:01.000Z" }, // 61s later, past the 60s lease
+      { db },
+    );
+
+    expect(releasedCount).toBe(1);
+    const [leg] = listRunLegs(runId, { db });
+    expect(leg.claimed_at).toBeNull();
+    expect(claimLegForSubmit(legId, "2026-01-01T00:01:02.000Z", { db })).toBe(true);
+  });
+
+  it("leaves a claim younger than the lease completely untouched — a genuinely in-flight submit is never preempted", () => {
+    const runId = createRun({ codexCronotonId: "cc-1", stepCount: 3 }, { db });
+    const legId = insertRunLeg({ runId, stepIndex: 0, legIndex: 0, definitionJson: "{}" }, { db });
+    claimLegForSubmit(legId, "2026-01-01T00:00:00.000Z", { db });
+
+    const releasedCount = releaseExpiredLegClaims(
+      { leaseMs: 60_000, now: "2026-01-01T00:00:30.000Z" }, // 30s later, still within the 60s lease
+      { db },
+    );
+
+    expect(releasedCount).toBe(0);
+    const [leg] = listRunLegs(runId, { db });
+    expect(leg.claimed_at).toBe("2026-01-01T00:00:00.000Z");
+  });
+
+  it("never touches claimed_at on a leg that is no longer pending — irrelevant there already, per markLegSubmitted's own doc", () => {
+    const runId = createRun({ codexCronotonId: "cc-1", stepCount: 3 }, { db });
+    const legId = insertRunLeg({ runId, stepIndex: 0, legIndex: 0, definitionJson: "{}" }, { db });
+    claimLegForSubmit(legId, "2026-01-01T00:00:00.000Z", { db });
+    markLegSubmitted(legId, { requestKey: "abc", chainId: "0" }, { db });
+
+    const releasedCount = releaseExpiredLegClaims(
+      { leaseMs: 60_000, now: "2026-01-01T00:05:00.000Z" },
+      { db },
+    );
+
+    expect(releasedCount).toBe(0);
+    const [leg] = listRunLegs(runId, { db });
+    expect(leg.claimed_at).toBe("2026-01-01T00:00:00.000Z");
+    expect(leg.status).toBe("submitted");
+  });
+
+  it("when scoped to a runId, only frees that run's own expired claims — a DIFFERENT run's expired claim is untouched", () => {
+    const runA = createRun({ codexCronotonId: "cc-1", stepCount: 3 }, { db });
+    seedCronoton("cc-2");
+    const runB = createRun({ codexCronotonId: "cc-2", stepCount: 3 }, { db });
+    const legA = insertRunLeg({ runId: runA, stepIndex: 0, legIndex: 0, definitionJson: "{}" }, { db });
+    const legB = insertRunLeg({ runId: runB, stepIndex: 0, legIndex: 0, definitionJson: "{}" }, { db });
+    claimLegForSubmit(legA, "2026-01-01T00:00:00.000Z", { db });
+    claimLegForSubmit(legB, "2026-01-01T00:00:00.000Z", { db });
+
+    const releasedCount = releaseExpiredLegClaims(
+      { leaseMs: 60_000, now: "2026-01-01T00:05:00.000Z", runId: runA },
+      { db },
+    );
+
+    expect(releasedCount).toBe(1);
+    expect(listRunLegs(runA, { db })[0].claimed_at).toBeNull();
+    expect(listRunLegs(runB, { db })[0].claimed_at).toBe("2026-01-01T00:00:00.000Z");
+  });
+
+  it("with no runId given, frees expired claims across EVERY run", () => {
+    const runA = createRun({ codexCronotonId: "cc-1", stepCount: 3 }, { db });
+    seedCronoton("cc-2");
+    const runB = createRun({ codexCronotonId: "cc-2", stepCount: 3 }, { db });
+    const legA = insertRunLeg({ runId: runA, stepIndex: 0, legIndex: 0, definitionJson: "{}" }, { db });
+    const legB = insertRunLeg({ runId: runB, stepIndex: 0, legIndex: 0, definitionJson: "{}" }, { db });
+    claimLegForSubmit(legA, "2026-01-01T00:00:00.000Z", { db });
+    claimLegForSubmit(legB, "2026-01-01T00:00:00.000Z", { db });
+
+    const releasedCount = releaseExpiredLegClaims(
+      { leaseMs: 60_000, now: "2026-01-01T00:05:00.000Z" },
+      { db },
+    );
+
+    expect(releasedCount).toBe(2);
+    expect(listRunLegs(runA, { db })[0].claimed_at).toBeNull();
+    expect(listRunLegs(runB, { db })[0].claimed_at).toBeNull();
   });
 });
 

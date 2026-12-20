@@ -288,12 +288,23 @@ export function insertRunLeg(
  * `RUN_STEP_DEADLINE_MS` (10 minutes by default) rather than "retry on the
  * very next pass" as it was before. The orphaned leg row itself is
  * permanently inert (never re-selected, never blocks anything else) —
- * harmless DB clutter, not a stuck run. A reconciliation sweep that frees
- * an expired claim before the full step deadline is a legitimate future
- * improvement, but is new recovery machinery deserving its own scoped
- * design, not a drive-by addition here (matching this file's own existing
- * "no retry-cap mechanism... an operator noticing is the backstop today"
- * posture for a different, pre-existing limitation).
+ * harmless DB clutter, not a stuck run" — CORRECTED (docs/work/
+ * khronoton-stale-claim-recovery/design.md): traced against the actual
+ * recovery paths rather than trusted, this orphan is NOT harmless.
+ * `isLegUnrecoverable` (`runs-driver.ts`)'s TTL circuit breaker only ever
+ * considers a `submitted` leg — a `pending` one (orphaned or not) never
+ * qualifies, so the run never fails outright. A `mode:'planner'` step's own
+ * upfront re-plan guard (`docs/work/aqp-evict-duplicate-legs/design.md`)
+ * correctly sees the orphan as still open and defers to
+ * `settleNonTerminalStepLegs` instead of re-planning — but that function's
+ * own `handleSubmitLeg` call hits this exact `claimLegForSubmit` guard every
+ * single pass, which fails every time (the stale `claimed_at` never clears
+ * itself). The run is genuinely, permanently wedged, and the self-block
+ * index (`schema.ts`) then silently suppresses the cronoton's own next
+ * scheduled fire for as long as the wedge persists. See
+ * {@link releaseExpiredLegClaims} — the reconciliation sweep this doc
+ * comment used to call "a legitimate future improvement... deserving its
+ * own scoped design," now built, closing this gap.
  */
 export function claimLegForSubmit(legId: string, claimedAt: string, dep: DbDep): boolean {
   const result = dep.db
@@ -309,18 +320,81 @@ export function claimLegForSubmit(legId: string, claimedAt: string, dep: DbDep):
 /**
  * Release a claim taken by {@link claimLegForSubmit} after a submit attempt
  * that did NOT land (so the leg stays `pending` for a later pass to retry —
- * the existing "no retry-cap mechanism" posture, unchanged). Unconditional:
- * the caller already knows it won the claim it's releasing, so there is no
- * race to guard against here (only the claim ACQUISITION needs the
- * conditional guard above). See {@link claimLegForSubmit}'s own doc for the
- * one known gap this does NOT cover: a process crash between the claim and
- * this call (or `markLegSubmitted`) leaves exactly one permanently-orphaned
- * `pending`+`claimed_at`-set leg row per occurrence — harmless, never
- * cleaned up by this function, by design (nothing calls this except the
- * normal submit-failure path).
+ * the existing "no retry-cap mechanism" posture, unchanged).
+ *
+ * `claimedAt` is a REQUIRED fencing token — the exact value the caller's own
+ * `claimLegForSubmit` call won — checked via `WHERE claimed_at = ?`
+ * (docs/work/khronoton-stale-claim-recovery/design.md). Originally
+ * unconditional on the theory that "the caller already knows it won the
+ * claim it's releasing, so there is no race to guard against here" — true
+ * only as long as nothing else could ever clear/reassign `claimed_at` out
+ * from under a still-live caller. {@link releaseExpiredLegClaims} makes that
+ * no longer true: a caller whose submit attempt is merely SLOW (not
+ * crashed) can have its claim freed by the lease sweep and re-claimed by a
+ * genuinely different caller before this (slow) caller's own
+ * `executeCodexTransaction` call finally resolves and reaches this
+ * function. Without the fence, the stale caller's release would blindly
+ * wipe out the NEW claimant's own currently-live claim — opening the door
+ * to a THIRD caller claiming the same leg while the second is still
+ * genuinely in flight, compounding the race rather than closing it. With
+ * the fence, a stale caller's release matches zero rows (the row's
+ * `claimed_at` no longer equals the stale caller's own token) and silently
+ * no-ops — exactly as intended, since the new claimant's own claim must be
+ * left completely untouched.
+ *
+ * Still does NOT cover `claimLegForSubmit`'s own documented crash-window
+ * gap (a process crash strictly between the claim and this call, or
+ * `markLegSubmitted`, never reaches ANY call that could release/fence
+ * anything) — see {@link releaseExpiredLegClaims} for the sweep that closes
+ * that one.
  */
-export function releaseLegClaim(legId: string, dep: DbDep): void {
-  dep.db.prepare(`UPDATE codex_cronoton_run_legs SET claimed_at = NULL WHERE id = ?`).run(legId);
+export function releaseLegClaim(legId: string, claimedAt: string, dep: DbDep): void {
+  dep.db
+    .prepare(`UPDATE codex_cronoton_run_legs SET claimed_at = NULL WHERE id = ? AND claimed_at = ?`)
+    .run(legId, claimedAt);
+}
+
+/**
+ * Free any `pending` leg's `claimed_at` once it has been held at least
+ * `leaseMs` (docs/work/khronoton-stale-claim-recovery/design.md) — the
+ * reconciliation sweep {@link claimLegForSubmit}'s own doc comment named as
+ * a future improvement. A leg whose claim is this old was, by construction,
+ * claimed by a caller that never followed up with {@link markLegSubmitted}
+ * or {@link releaseLegClaim} — almost always a process crash/restart
+ * strictly between the won claim and either of those two calls, since a
+ * normal submit attempt (success or failure) always resolves the lease
+ * itself within one `executeCodexTransaction` round-trip, far short of the
+ * lease.
+ *
+ * Conditional on `status = 'pending'`, mirroring {@link claimLegForSubmit}'s
+ * own guard: once a leg leaves `pending`, `claimed_at` is already
+ * permanently irrelevant to it (a non-pending leg can never be claimed
+ * again), so there is nothing to free there — this never touches a
+ * `submitted`/`confirmed`/`failed` leg's `claimed_at`, even if it happens to
+ * still be set.
+ *
+ * Scoped to a single `runId` when given (the normal call shape — one
+ * `driveRunOnce` call only ever needs to free ITS OWN run's stale claims);
+ * global across every run when omitted. Returns the number of legs freed,
+ * so a caller can decide whether to also grant a short deadline grace
+ * window (see `runs-driver.ts`'s own call site for why).
+ */
+export function releaseExpiredLegClaims(
+  params: { leaseMs: number; now: string; runId?: string },
+  dep: DbDep,
+): number {
+  const cutoff = new Date(new Date(params.now).getTime() - params.leaseMs).toISOString();
+  const runFilter = params.runId !== undefined ? ` AND run_id = ?` : ``;
+  const args: unknown[] = [cutoff];
+  if (params.runId !== undefined) args.push(params.runId);
+  const result = dep.db
+    .prepare(
+      `UPDATE codex_cronoton_run_legs
+          SET claimed_at = NULL
+        WHERE status = 'pending' AND claimed_at IS NOT NULL AND claimed_at < ?${runFilter}`,
+    )
+    .run(...args);
+  return result.changes;
 }
 
 /**
@@ -333,19 +407,43 @@ export function releaseLegClaim(legId: string, dep: DbDep): void {
  * `claimLegForSubmit`'s own `WHERE status = 'pending'` guard already makes
  * `claimed_at` irrelevant for this leg forever (a non-pending leg can never
  * be claimed again), so there is nothing left to clean up.
+ *
+ * `input.claimedAt`, when given, is a FENCING TOKEN (docs/work/
+ * khronoton-stale-claim-recovery/design.md) — the exact timestamp the
+ * caller's own earlier {@link claimLegForSubmit} call won — added to the
+ * WHERE clause as `AND claimed_at = ?`. Closes a real race
+ * {@link releaseExpiredLegClaims} reopens on its own: a caller whose submit
+ * attempt is merely SLOW (not crashed) can have its claim freed by the lease
+ * sweep and re-claimed by a genuinely different caller; without the fence,
+ * the ORIGINAL (stale) caller's own eventual `markLegSubmitted` would match
+ * `WHERE status = 'pending'` just as validly as the NEW claimant's does,
+ * silently overwriting the new claimant's `request_key` with the stale
+ * caller's own — or, worse, both writes racing to be "the" recorded
+ * submission for two DIFFERENT real on-chain transactions. With the token,
+ * a stale caller whose claim was stolen matches zero rows (the row's
+ * `claimed_at` has moved on to the new claimant's own token) and throws
+ * {@link LegAlreadySubmittedError} exactly as if it had lost an ordinary
+ * sequential race — it can never clobber the new claimant's write. Optional,
+ * and omitted by every call site that predates this fencing (plain fixture
+ * setup in tests, never a real claim-then-submit flow) to stay
+ * byte-identical: {@link handleSubmitLeg} (`runs-driver.ts`), the only
+ * production caller, always supplies it.
  */
 export function markLegSubmitted(
   legId: string,
-  input: { requestKey: string; chainId: string },
+  input: { requestKey: string; chainId: string; claimedAt?: string },
   dep: DbDep,
 ): void {
+  const fenceClause = input.claimedAt !== undefined ? ` AND claimed_at = ?` : ``;
+  const args: unknown[] = [input.requestKey, input.chainId, new Date().toISOString(), legId];
+  if (input.claimedAt !== undefined) args.push(input.claimedAt);
   const result = dep.db
     .prepare(
       `UPDATE codex_cronoton_run_legs
           SET status = 'submitted', request_key = ?, chain_id = ?, submitted_at = ?
-        WHERE id = ? AND status = 'pending'`,
+        WHERE id = ? AND status = 'pending'${fenceClause}`,
     )
-    .run(input.requestKey, input.chainId, new Date().toISOString(), legId);
+    .run(...args);
   if (result.changes !== 1) {
     throw new LegAlreadySubmittedError(legId);
   }

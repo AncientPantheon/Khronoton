@@ -35,7 +35,7 @@
  */
 
 import type { ChainRuntime, Config, Database, KeyResolver, OnAudit } from "./seams.js";
-import { DEFAULT_MAX_REPLAN_ATTEMPTS, RUN_STEP_DEADLINE_MS } from "./seams.js";
+import { CLAIM_LEASE_MS, DEFAULT_MAX_REPLAN_ATTEMPTS, RUN_STEP_DEADLINE_MS } from "./seams.js";
 import {
   advanceRunStep,
   bumpRunAttempt,
@@ -45,6 +45,7 @@ import {
   listRunLegs,
   listStrandedSubmittedLegs,
   claimLegForSubmit,
+  releaseExpiredLegClaims,
   releaseLegClaim,
   markLegConfirmed,
   markLegFailed,
@@ -223,7 +224,15 @@ async function handleSubmitLeg(
     return false;
   }
 
-  const claimed = claimLegForSubmit(leg.id, now.toISOString(), { db: ctx.db });
+  // This exact token is the fencing value threaded through both follow-up
+  // calls below (docs/work/khronoton-stale-claim-recovery/design.md) — if
+  // `releaseExpiredLegClaims` frees THIS claim out from under a merely-slow
+  // (not crashed) call before it gets here, a DIFFERENT caller's own token
+  // will already be stamped on the row by then, and both `markLegSubmitted`
+  // and `releaseLegClaim` below will correctly no-op/reject rather than
+  // clobber that other caller's live claim.
+  const claimedAt = now.toISOString();
+  const claimed = claimLegForSubmit(leg.id, claimedAt, { db: ctx.db });
   if (!claimed) {
     // Lost the race: a concurrent caller already claimed (or submitted, or
     // otherwise moved on) this exact leg since `stepLegs` was read. Back off
@@ -239,14 +248,17 @@ async function handleSubmitLeg(
   });
 
   if (result.ok && result.requestKey && result.chainId) {
-    markLegSubmitted(leg.id, { requestKey: result.requestKey, chainId: result.chainId }, { db: ctx.db });
+    markLegSubmitted(leg.id, { requestKey: result.requestKey, chainId: result.chainId, claimedAt }, { db: ctx.db });
     return true;
   }
 
   // Release the claim so a LATER pass can still retry this still-`pending`
   // leg — the existing no-retry-cap posture (design.md §F) is unchanged; only
-  // the CONCURRENT-double-submit window this claim closes is new.
-  releaseLegClaim(leg.id, { db: ctx.db });
+  // the CONCURRENT-double-submit window this claim closes is new. Fenced by
+  // `claimedAt`: if this call's own claim was stolen by the lease sweep
+  // while the submit above was still resolving, this becomes a safe no-op
+  // instead of wiping out the new claimant's own live claim.
+  releaseLegClaim(leg.id, claimedAt, { db: ctx.db });
 
   await ctx.onAudit({
     action: "codex_cronoton_run_leg.submit_failed",
@@ -851,6 +863,41 @@ async function executeAction(
 export async function driveRunOnce(runId: string, now: Date, ctx: RunsDriverCtx): Promise<void> {
   const initialRun = getRun(runId, { db: ctx.db });
   if (!initialRun) return; // the run vanished between listInFlightRuns and this call
+
+  // Stale leg-claim recovery (docs/work/khronoton-stale-claim-recovery/
+  // design.md): free any of THIS run's claims that have outlived the lease
+  // — i.e. a process crashed/restarted strictly between a won
+  // `claimLegForSubmit` and either `markLegSubmitted` or `releaseLegClaim`
+  // ever running. Scoped to `runId`, once per call, BEFORE the decision
+  // loop below ever reads a leg's state — covers both this function's own
+  // callers: `advanceInFlightRunsOnce`'s sweep (one `driveRunOnce` per
+  // in-flight run already) and a direct HTTP-triggered call (`executeNow`),
+  // with no second, redundant sweep needed in either caller.
+  //
+  // If this freed something AND the run's own barrier deadline has ALREADY
+  // passed, grant a short grace extension before `advanceRun` is ever
+  // called this pass — codifying the incident's own manual recovery ("push
+  // the deadline FORWARD precisely to dodge the replan path") as an
+  // automatic rule, narrowly scoped to exactly this situation. A
+  // `mode:'planner'` step doesn't strictly need this (the existing
+  // aqp-evict-duplicate-legs upfront guard already defers to
+  // `settleNonTerminalStepLegs`, which resubmits the now-reclaimable leg
+  // without ever reaching `replanOrFail`'s `canReplan`-gated choice) — but a
+  // `mode:'single'` step has no such fallback: `policy.canReplan` is
+  // `false`, so a passed deadline reaches `fail-run` immediately, with no
+  // chance to retry a leg that is, in fact, now perfectly submittable. A run
+  // stuck for any OTHER reason (nothing was just freed) gets no extra grace
+  // and reaches `fail-run`/the existing TTL circuit breaker exactly as
+  // before this fix.
+  const leaseMs = ctx.config?.claimLeaseMs ?? CLAIM_LEASE_MS;
+  const releasedCount = releaseExpiredLegClaims({ leaseMs, now: now.toISOString(), runId }, { db: ctx.db });
+  if (releasedCount > 0) {
+    const deadlinePassed =
+      initialRun.deadline_at != null && now.getTime() > new Date(initialRun.deadline_at).getTime();
+    if (deadlinePassed) {
+      touchRunDeadline(runId, new Date(now.getTime() + leaseMs).toISOString(), { db: ctx.db });
+    }
+  }
 
   // Fetched ONCE for the whole call, not per inner-loop pass: a run's
   // parent cronoton_id is immutable for the run's lifetime, so its static
