@@ -60,7 +60,7 @@ function parseJson<T>(json: string | null, fallback: T): T {
  * body) — there is no on-chain entrypoint that splits `CC_Inject` itself
  * into independent legs the way `URHC_BuildEvictPlans` hands evict a
  * ready-made array of independent per-beneficiary legs. The real splitting
- * primitive (`CCp_FvtFixSlice`) is already used by `ouronet.aqp-unstall`,
+ * primitive (`Cp_FvtFixSlice`) is already used by `ouronet.aqp-unstall`,
  * but this package's chained-run engine submits every leg of ONE
  * `mode:'planner'` step in parallel with no serial-then-parallel mixing
  * within a single step (`run-advance.ts`'s `stepMode: 'parallel'` for every

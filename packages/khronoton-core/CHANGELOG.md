@@ -4,6 +4,18 @@ All notable changes to `@ancientpantheon/khronoton-core`.
 
 The engine's pre-extraction history lives in the AncientHoldings hub, whose inline scheduler ("Cronoton") this package extracts and generalises.
 
+## 0.34.0 — 2026-12-22
+
+**MINOR — fix(planners): re-point aqp-evict/aqp-unstall legs to the PureV76-renamed AQP members (`CC_EvictSingleReward` -> `C_EvictSingleReward`, `CCp_FvtFixSlice` -> `Cp_FvtFixSlice`). The doubled prefix dropped a letter because the pay path no longer reaches the ~40k-gas table scan.**
+
+PureV76 landed on StoaChain 2026-12-21 (SEALED), renaming 19 AQP client entrypoints. This package's only exposure is these two — its planners hardcode the fully-qualified member names, and only `ouronet.aqp-evict`'s fan-out leg (`evict.ts:309`) and `ouronet.aqp-unstall`'s fix-slice leg (`unstall.ts:159`) reference changed members. Confirmed directly that the other 17 renames (the AQP-POOL batch ops, `AQP-FVT|CC_Collect`, `CC_Inject*`/`Latch*`/`Unstale*`/`Recompute*`, two "gained-a-letter" `C_Sync*` anchors) do not appear anywhere in this package's `src/`. Three member names that genuinely keep their doubled prefix were left untouched and verified unchanged: `AQP-EVCT|CC_FullEvictRewards` (evict's own single-tx probe leg), `AQP-FVT|CC_Inject`, `AQP-FVT|CC_InjectFinalize` (both inject.ts).
+
+Mechanical global token swap across `src/` (code, comments, test expectations) — both old tokens are unique, never a substring of a keep-name, so a single whole-package find/replace was safe. Touched the two functional `pactCode`-emission sites, every test asserting the exact wire string (`evict.test.ts`, `unstall.test.ts`, `runs-driver.test.ts`, `khronoton-builtins-integration.test.ts` — including the `not.toContain(...)` negative assertions guarding the Talos-routing path, which correctly track the new token too), the `BUILTIN_DESCRIPTORS` catalog + its own test, a cross-reference comment in `inject.ts`, and `pure/fanout-ttl.ts`'s doc comment. The generated schema docs (`dist/schema/raw-cronoton.{schema.json,md}`) regenerate automatically from `npm run build`, not hand-edited. Historical CHANGELOG/README version-history entries quoting the old names are deliberately left untouched — they describe past releases accurately as of their own publish date.
+
+Full diff reviewed line-by-line before shipping (every hunk a clean, intended token substitution — no unintended side effects, no false-positive matches). Full design writeup: `docs/work/purev76-aqp-rename/design.md`. **1781 specs pass** (114 files, run twice for stability), clean `tsc`/build.
+
+**Consumer note:** the AncientHoldings hub is currently running a `patch-package` stopgap on `0.32.1` applying exactly these two renames. When the hub bumps its pin to `^0.34.0`, it must delete that patch file in the same change (order: delete patch -> bump pin -> `npm ci` -> build -> reload web + worker), or `npm ci`'s postinstall will abort trying to apply a `0.32.1` patch to `0.34.0`.
+
 ## 0.33.0 — 2026-12-20
 
 **MINOR — closed a real availability bug: a process crash/restart strictly between a won leg claim and its follow-up could permanently wedge a run (and silently suppress its cronoton's next scheduled fire) forever. Includes one BREAKING signature change to a public store function, `releaseLegClaim`.**

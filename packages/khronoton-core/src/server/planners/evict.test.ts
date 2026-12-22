@@ -109,7 +109,7 @@ function makeStepRow(over: Partial<CodexCronotonStepRow> = {}): CodexCronotonSte
  * `(take 1 (ouronet-ns.AQP-EVCT.URHC_BuildEvictPlans "OuroLpFarm-x_P-KU2bWWt9"))`.
  * `pool-id`/`claimable` are real fields on the response that `evictPlanner`
  * never reads (neither is an arg to `CC_FullEvictRewards`/
- * `CC_EvictSingleReward`) — kept here to prove normalization tolerates and
+ * `C_EvictSingleReward`) — kept here to prove normalization tolerates and
  * ignores unconsumed extra fields, exactly as a real response will have them.
  */
 const REAL_MAINNET_PLAN_ENTRY = {
@@ -190,7 +190,7 @@ describe("evictPlanner", () => {
     });
   });
 
-  it("fans out to one CC_EvictSingleReward leg per plan entry when the full-evict probe refuses as unmineable (gasUsed over the ceiling)", async () => {
+  it("fans out to one C_EvictSingleReward leg per plan entry when the full-evict probe refuses as unmineable (gasUsed over the ceiling)", async () => {
     const plan = [
       { beneficiary: "k:ben-1", "score-entity-type": { int: 1 }, "score-entity-id": "se-1", "reward-dptf-id": "dptf-1" },
       { beneficiary: "k:ben-2", "score-entity-type": { int: 3 }, "score-entity-id": "se-2", "reward-dptf-id": "dptf-2" },
@@ -211,7 +211,7 @@ describe("evictPlanner", () => {
 
     expect(legs).toHaveLength(3);
     const expectedPactCode =
-      '(ouronet-ns.TS02-C3.AQP-EVCT|CC_EvictSingleReward (read-string "patron") (read-string "executor") ' +
+      '(ouronet-ns.TS02-C3.AQP-EVCT|C_EvictSingleReward (read-string "patron") (read-string "executor") ' +
       '(read-string "fvt-id") (read-string "beneficiary") (read-integer "score-entity-type") ' +
       '(read-string "score-entity-id") (read-string "reward-dptf-id"))';
     legs.forEach((leg, i) => {
@@ -374,8 +374,8 @@ describe("evictPlanner", () => {
     const { legs } = normalizePlannerResult(await evictPlanner(makeStepRow(), makeCtx()));
 
     expect(legs).toHaveLength(1);
-    expect(legs[0].pactCode).toContain("ouronet-ns.TS02-C3.AQP-EVCT|CC_EvictSingleReward");
-    expect(legs[0].pactCode).not.toContain("ouronet-ns.AQP-EVCT.CC_EvictSingleReward");
+    expect(legs[0].pactCode).toContain("ouronet-ns.TS02-C3.AQP-EVCT|C_EvictSingleReward");
+    expect(legs[0].pactCode).not.toContain("ouronet-ns.AQP-EVCT.C_EvictSingleReward");
   });
 
   it(
@@ -408,7 +408,7 @@ describe("evictPlanner", () => {
       );
 
       expect(legs).toHaveLength(1);
-      expect(legs[0].pactCode).toContain("CC_EvictSingleReward");
+      expect(legs[0].pactCode).toContain("C_EvictSingleReward");
       expect(legs[0].payload).toEqual({
         patron: "k:patron",
         executor: "Ѻ.executor-1",

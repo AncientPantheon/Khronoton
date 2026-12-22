@@ -109,7 +109,7 @@ describe("unstallPlanner", () => {
     expect(dirtyRead).toHaveBeenCalledTimes(1);
   });
 
-  it("returns exactly one CCp_FvtFixSlice leg for a small stale-user list whose probes both succeed under the ceiling (splitPlan's own fitsInOne short-circuit)", async () => {
+  it("returns exactly one Cp_FvtFixSlice leg for a small stale-user list whose probes both succeed under the ceiling (splitPlan's own fitsInOne short-circuit)", async () => {
     const users = ["k:u1", "k:u2", "k:u3"];
     dirtyRead
       .mockResolvedValueOnce({ result: { status: "success", data: users } }) // stale read
@@ -120,7 +120,7 @@ describe("unstallPlanner", () => {
 
     expect(legs).toHaveLength(1);
     expect(legs[0].pactCode).toBe(
-      '(ouronet-ns.TS02-C3.AQP-FVT|CCp_FvtFixSlice (read-string "patron") (read-string "fvt-id") (read-string "reward-dptf-id") (read-msg "users"))',
+      '(ouronet-ns.TS02-C3.AQP-FVT|Cp_FvtFixSlice (read-string "patron") (read-string "fvt-id") (read-string "reward-dptf-id") (read-msg "users"))',
     );
     expect(legs[0].payload).toEqual({
       patron: "k:patron",
@@ -131,7 +131,7 @@ describe("unstallPlanner", () => {
     expect(dirtyRead).toHaveBeenCalledTimes(3);
   });
 
-  it("fans out into multiple CCp_FvtFixSlice legs, each a disjoint subset, when the single-batch probe is refused over the ceiling and splitPlan must shrink and retry", async () => {
+  it("fans out into multiple Cp_FvtFixSlice legs, each a disjoint subset, when the single-batch probe is refused over the ceiling and splitPlan must shrink and retry", async () => {
     const users = Array.from({ length: 100 }, (_, i) => `k:u${i}`);
     dirtyRead
       .mockResolvedValueOnce({ result: { status: "success", data: users } }) // stale read
@@ -156,7 +156,7 @@ describe("unstallPlanner", () => {
     expect(legs).toHaveLength(3);
     expect(legs.map((l) => (l.payload.users as string[]).length)).toEqual([34, 33, 33]);
     const expectedPactCode =
-      '(ouronet-ns.TS02-C3.AQP-FVT|CCp_FvtFixSlice (read-string "patron") (read-string "fvt-id") ' +
+      '(ouronet-ns.TS02-C3.AQP-FVT|Cp_FvtFixSlice (read-string "patron") (read-string "fvt-id") ' +
       '(read-string "reward-dptf-id") (read-msg "users"))';
     const seen = new Set<string>();
     for (const leg of legs) {
@@ -212,7 +212,7 @@ describe("unstallPlanner", () => {
     const { legs } = normalizePlannerResult(await unstallPlanner(makeStepRow(), makeCtx()));
 
     expect(legs).toHaveLength(1);
-    expect(legs[0].pactCode).toContain("ouronet-ns.TS02-C3.AQP-FVT|CCp_FvtFixSlice");
-    expect(legs[0].pactCode).not.toContain("ouronet-ns.AQP-FVT.CCp_FvtFixSlice");
+    expect(legs[0].pactCode).toContain("ouronet-ns.TS02-C3.AQP-FVT|Cp_FvtFixSlice");
+    expect(legs[0].pactCode).not.toContain("ouronet-ns.AQP-FVT.Cp_FvtFixSlice");
   });
 });

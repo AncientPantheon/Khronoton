@@ -200,7 +200,7 @@ describe("khronoton built-ins end-to-end worked example (docs/work/scan-then-fan
         plannerParams: {
           from: { $yield: "stale" },
           size: 12,
-          pactCode: '(some-module.CCp_FvtFixSlice (read-string "fvt-id") (read-list "slice"))',
+          pactCode: '(some-module.Cp_FvtFixSlice (read-string "fvt-id") (read-list "slice"))',
           payload: { "fvt-id": "fvt-123" },
         },
         config: STEP_CONFIG,

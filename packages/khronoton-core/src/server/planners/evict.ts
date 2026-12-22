@@ -7,7 +7,7 @@
  * Shape: one Pact *read* (`URHC_BuildEvictPlans`) computes the plan ON-CHAIN,
  * so this planner never decides leg count itself — it tries one transaction
  * (`CC_FullEvictRewards`) first and only fans out to one leg per plan entry
- * (`CC_EvictSingleReward`) when that one transaction genuinely cannot fit the
+ * (`C_EvictSingleReward`) when that one transaction genuinely cannot fit the
  * block's gas ceiling (never on any OTHER simulate failure, which propagates
  * as a real error instead — see step 8 below).
  *
@@ -53,7 +53,7 @@ interface EvictPlannerParams {
   patronAccount: string;
   /**
    * A glyph Ouronet account (`Ѻ.…`/`Σ.…`), NEVER a native `k:` account — this
-   * is the `evictor` argument `CC_FullEvictRewards`/`CC_EvictSingleReward`
+   * is the `evictor` argument `CC_FullEvictRewards`/`C_EvictSingleReward`
    * pass to `AQP-FVT::UEV_ExecutorIzFvtOwner`, which enforces EXACT STRING
    * EQUALITY against the FVT's own glyph owner-konto (`RPS::UR_FVT|OwnerKonto
    * fvt-id`) — confirmed live: every FVT's owner-konto is a glyph account,
@@ -72,7 +72,7 @@ interface EvictPlannerParams {
  * ONE EVICTABLE REWARD LEG, as `URHC_BuildEvictPlans` emits it (decoded to
  * camelCase, field-for-field ported from `fvtChain.ts`'s own decoder — no
  * on-chain schema exists to typecheck against, matching the source's own
- * caveat). Only the fields `CC_EvictSingleReward`'s args actually consume are
+ * caveat). Only the fields `C_EvictSingleReward`'s args actually consume are
  * carried here; `poolId`/`claimable` are not args to either entrypoint.
  */
 interface EvictLeg {
@@ -126,7 +126,7 @@ function unwrapPactInt(value: unknown): number | null {
  * type assertion over `unknown` is not enough here either.
  *
  * `pool-id`/`claimable` are read-but-ignored (neither is an arg to
- * `CC_FullEvictRewards`/`CC_EvictSingleReward`) — `claimable` specifically
+ * `CC_FullEvictRewards`/`C_EvictSingleReward`) — `claimable` specifically
  * must NEVER be parsed as a JS number even by a future caller that does
  * need it; it carries up to 24 decimal digits, well past `Number`'s safe
  * precision, so it would need to stay a string throughout.
@@ -169,7 +169,7 @@ function normalizeEvictPlanEntry(value: unknown): EvictLeg | null {
  *    numeric `gasUsed` on the `ok:false` result) — any OTHER failure
  *    rethrows as a genuine error, never silently treated as "needs
  *    splitting".
- * 9. Fan out: one `CC_EvictSingleReward` leg per plan entry.
+ * 9. Fan out: one `C_EvictSingleReward` leg per plan entry.
  */
 export const evictPlanner: StepPlanner = async (
   step: CodexCronotonStepRow,
@@ -224,7 +224,7 @@ export const evictPlanner: StepPlanner = async (
   // exec, and the exec code's prefix is absent from `GAS_PAYER`'s payable-
   // module whitelist (which only matches `"(ouronet-ns.TS"`, never
   // `"(ouronet-ns.AQP-EVCT."`). `TS02-C3` is Talos, the one client-reachable
-  // path. The `|` in `AQP-EVCT|CC_FullEvictRewards`/`AQP-EVCT|CC_EvictSingleReward`
+  // path. The `|` in `AQP-EVCT|CC_FullEvictRewards`/`AQP-EVCT|C_EvictSingleReward`
   // is part of the literal function name, NOT a namespace separator.
   // Signatures are identical; this is a path change only.
   const talos = `${ctx.runtime.namespace}.TS02-C3`;
@@ -306,7 +306,7 @@ export const evictPlanner: StepPlanner = async (
 
   return legs.map(
     (leg): PlannedLeg => ({
-      pactCode: `(${talos}.AQP-EVCT|CC_EvictSingleReward (read-string "patron") (read-string "executor") (read-string "fvt-id") (read-string "beneficiary") (read-integer "score-entity-type") (read-string "score-entity-id") (read-string "reward-dptf-id"))`,
+      pactCode: `(${talos}.AQP-EVCT|C_EvictSingleReward (read-string "patron") (read-string "executor") (read-string "fvt-id") (read-string "beneficiary") (read-integer "score-entity-type") (read-string "score-entity-id") (read-string "reward-dptf-id"))`,
       config: fanoutConfig,
       payload: {
         patron: patronAccount,

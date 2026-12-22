@@ -8,12 +8,12 @@
  * returns the raw item list to split, not a pre-built on-chain plan — the
  * actual leg-count decision is this planner's own, delegated whole to the
  * generic gas-probe-and-pack algorithm (`../pure/split-plan.js`, ported
- * separately). `CCp_FvtFixSlice` is the parallel-safe, order-independent
+ * separately). `Cp_FvtFixSlice` is the parallel-safe, order-independent
  * repair entrypoint `FVT_FIX_SLICE` names — disjoint slices of stale users can
  * be sent together, which is exactly what `splitPlan`'s batches are.
  *
  * Talos routing + read-vs-write split (docs/work/aqp-planners-talos-routing/
- * design.md): a direct `AQP-FVT.CCp_FvtFixSlice` exec fails BOTH of Ouronet's
+ * design.md): a direct `AQP-FVT.Cp_FvtFixSlice` exec fails BOTH of Ouronet's
  * client-call gates (no calling module, and the exec code's prefix is absent
  * from `GAS_PAYER`'s payable-module whitelist) — Talos (`TS02-C3`) is the
  * only client-reachable path, so every WRITE leg routes through it. The plan
@@ -53,7 +53,7 @@ interface UnstallPlannerParams {
  * 1. Parse `fvtId`/`patronAccount`/`rewardDptfId` from
  *    `step.planner_params_json`. Derive `executor = k:<the step's own first
  *    signer's publicKey>` — identical validation shape to `evictPlanner`'s
- *    own (`executor` itself is unused by `CCp_FvtFixSlice`'s signature —
+ *    own (`executor` itself is unused by `Cp_FvtFixSlice`'s signature —
  *    `(patron, fvt-id, reward-dptf-id, users)`, no credited caller — but the
  *    signer-presence check stays, since a step with zero signers can never
  *    build or sign ANY leg this planner might produce).
@@ -65,7 +65,7 @@ interface UnstallPlannerParams {
  *    list to split.
  * 3. Zero stale users → `[]` (step trivially satisfied).
  * 4. Else `splitPlan(staleUsers, probe, ceiling)` (`../pure/split-plan.js`),
- *    where `probe` builds a `CCp_FvtFixSlice` leg for the candidate batch and
+ *    where `probe` builds a `Cp_FvtFixSlice` leg for the candidate batch and
  *    simulates it; a `SplitResult.ok:false` rethrows as a genuine error,
  *    never silently treated as "nothing to do".
  * 5. Return one `PlannedLeg` per batch in the result.
@@ -89,7 +89,7 @@ export const unstallPlanner: StepPlanner = async (
   const signers = parseJson<CodexSigner[]>(step.signers_json, []);
   if (signers.length === 0) {
     throw new Error(
-      "ouronet.aqp-unstall: step.signers_json must have at least one signer (needed to build/sign a leg, even though CCp_FvtFixSlice itself takes no executor arg)",
+      "ouronet.aqp-unstall: step.signers_json must have at least one signer (needed to build/sign a leg, even though Cp_FvtFixSlice itself takes no executor arg)",
     );
   }
 
@@ -109,16 +109,16 @@ export const unstallPlanner: StepPlanner = async (
   // sequence against one contract.
   const fvt = `${ctx.runtime.namespace}.AQP-FVT`;
 
-  // The WRITE leg below (`CCp_FvtFixSlice`) does NOT call `AQP-FVT` directly —
+  // The WRITE leg below (`Cp_FvtFixSlice`) does NOT call `AQP-FVT` directly —
   // Ouronet's architecture refuses that two separate ways: the core entrypoint
   // opens with `(P|UEV_IMC)` (an inter-module call gate with no calling module
   // on a direct exec), and even if that passed, `DALOS.GAS_PAYER`'s payable-
   // module whitelist only matches a `"(ouronet-ns.TS"` prefix, never
   // `"(ouronet-ns.AQP-FVT."` — `AQP-FVT.*` can only ever fail to buy gas.
   // `TS02-C3` is Talos, the one client-reachable path OuronetUI's own
-  // `fvtOwnerSpecs.tsx:328` already uses (`"TS02-C3.AQP-FVT|CCp_FvtFixSlice"`).
+  // `fvtOwnerSpecs.tsx:328` already uses (`"TS02-C3.AQP-FVT|Cp_FvtFixSlice"`).
   // The `|` is part of the literal function name, NOT a namespace separator —
-  // `AQP-FVT|CCp_FvtFixSlice` is one identifier on `TS02-C3`, not qualified
+  // `AQP-FVT|Cp_FvtFixSlice` is one identifier on `TS02-C3`, not qualified
   // access into `AQP-FVT`. Signatures are identical; this is a path change only.
   const talos = `${ctx.runtime.namespace}.TS02-C3`;
 
@@ -156,7 +156,7 @@ export const unstallPlanner: StepPlanner = async (
   // `(read-msg "users")` — env-data's generic JSON-value reader, since
   // `read-string`/`read-integer` are scalar-only; `addData` already
   // serializes array values as-is per `executor.ts`'s `buildTransaction`.
-  const fixSlicePactCode = `(${talos}.AQP-FVT|CCp_FvtFixSlice (read-string "patron") (read-string "fvt-id") (read-string "reward-dptf-id") (read-msg "users"))`;
+  const fixSlicePactCode = `(${talos}.AQP-FVT|Cp_FvtFixSlice (read-string "patron") (read-string "fvt-id") (read-string "reward-dptf-id") (read-msg "users"))`;
 
   const probe = async (batch: readonly string[]): Promise<ProbeOutcome> => {
     const leg: PlannedLeg = {
@@ -178,7 +178,7 @@ export const unstallPlanner: StepPlanner = async (
     // genuine error should be treated as "infeasible," so letting it
     // propagate out of this callback and up through `splitPlan` unchanged is
     // correct.
-    throw new Error(result.error ?? "CCp_FvtFixSlice simulation failed");
+    throw new Error(result.error ?? "Cp_FvtFixSlice simulation failed");
   };
 
   const ceiling = ctx.config?.autoGasCeiling ?? AUTO_GAS_CEILING;

@@ -32,7 +32,7 @@
 export const CHAIN_GAS_PER_SECOND = 2_000_000 / 30;
 
 /**
- * The heaviest measured per-leg cost for a `CC_EvictSingleReward` leg — a
+ * The heaviest measured per-leg cost for a `C_EvictSingleReward` leg — a
  * triplet/coil-lane evict, per the live measurement this constant is named
  * for. Deliberately the HEAVY end (not an average): sizing ttl is a
  * never-underestimate problem — a too-short ttl silently drops legs, a

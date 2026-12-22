@@ -172,7 +172,7 @@ export const BUILTIN_DESCRIPTORS: Record<string, BuiltinDescriptor> = {
     label: "Evict Rewards",
     kind: "standalone",
     description:
-      "Evicts all outstanding rewards for an FVT patron, trying one CC_FullEvictRewards transaction first and fanning out to one CC_EvictSingleReward leg per plan entry only when that one transaction cannot fit the block's gas ceiling.",
+      "Evicts all outstanding rewards for an FVT patron, trying one CC_FullEvictRewards transaction first and fanning out to one C_EvictSingleReward leg per plan entry only when that one transaction cannot fit the block's gas ceiling.",
     params: [
       { name: "fvtId", label: "FVT ID", type: "string", required: true },
       { name: "patronAccount", label: "Patron Account", type: "string", required: true },
@@ -188,7 +188,7 @@ export const BUILTIN_DESCRIPTORS: Record<string, BuiltinDescriptor> = {
     preview() {
       return {
         summary: "Evict all outstanding rewards",
-        entrypoints: ["CC_FullEvictRewards", "CC_EvictSingleReward (fan-out)"],
+        entrypoints: ["CC_FullEvictRewards", "C_EvictSingleReward (fan-out)"],
       };
     },
   },
@@ -198,7 +198,7 @@ export const BUILTIN_DESCRIPTORS: Record<string, BuiltinDescriptor> = {
     label: "Unstale FVT",
     kind: "standalone",
     description:
-      "Repairs stale present users for an FVT patron via CCp_FvtFixSlice, fanning out one leg per gas-probed batch of stale users. Repairs staleness only — never moves funds.",
+      "Repairs stale present users for an FVT patron via Cp_FvtFixSlice, fanning out one leg per gas-probed batch of stale users. Repairs staleness only — never moves funds.",
     params: [
       { name: "fvtId", label: "FVT ID", type: "string", required: true },
       { name: "patronAccount", label: "Patron Account", type: "string", required: true },
@@ -207,7 +207,7 @@ export const BUILTIN_DESCRIPTORS: Record<string, BuiltinDescriptor> = {
     preview() {
       return {
         summary: "Unstale FVT",
-        entrypoints: ["CCp_FvtFixSlice (fan-out)"],
+        entrypoints: ["Cp_FvtFixSlice (fan-out)"],
       };
     },
   },

@@ -701,7 +701,7 @@ describe("driveRunOnce — end-to-end with the real registered ouronet.aqp-evict
       };
       // Per-leg values flow through `payload` (env-data), never
       // string-concatenated into `pactCode` — see planners/evict.ts.
-      expect(definition.pactCode).toContain("CC_EvictSingleReward");
+      expect(definition.pactCode).toContain("C_EvictSingleReward");
       expect(definition.pactCode).not.toContain(plan[i].beneficiary);
       expect(definition.payload).toEqual({
         patron: "k:patron-e2e-3",
@@ -923,7 +923,7 @@ describe("driveRunOnce — end-to-end: ouronet.aqp-unstall fans out, one batch f
     const failedRequestKey = legs[0].request_key!;
 
     // The first batch's leg fails; the second's succeeds — a genuine,
-    // independent-slice failure (design.md §C: `CCp_FvtFixSlice` is
+    // independent-slice failure (design.md §C: `Cp_FvtFixSlice` is
     // parallel-safe, order-independent), triggering `replanOrFail`'s
     // `canReplan:true` path once both legs resolve (`run-advance.ts` step 6).
     // Keyed by request-key string, not call order or count, so this is

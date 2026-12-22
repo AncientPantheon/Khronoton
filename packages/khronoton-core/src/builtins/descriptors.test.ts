@@ -94,7 +94,7 @@ describe("preview() reports the real entrypoint(s), in the real try-this-then-th
       patronAccount: "k:patron",
     });
 
-    expect(preview?.entrypoints).toEqual(["CC_FullEvictRewards", "CC_EvictSingleReward (fan-out)"]);
+    expect(preview?.entrypoints).toEqual(["CC_FullEvictRewards", "C_EvictSingleReward (fan-out)"]);
   });
 
   it("ouronet.aqp-unstall previews the fan-out-only entrypoint", () => {
@@ -104,7 +104,7 @@ describe("preview() reports the real entrypoint(s), in the real try-this-then-th
       rewardDptfId: "dptf-1",
     });
 
-    expect(preview?.entrypoints).toEqual(["CCp_FvtFixSlice (fan-out)"]);
+    expect(preview?.entrypoints).toEqual(["Cp_FvtFixSlice (fan-out)"]);
   });
 });
 
