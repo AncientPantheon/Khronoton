@@ -287,13 +287,15 @@ export const evictPlanner: StepPlanner = async (
     throw new Error(fullResult.error ?? "CC_FullEvictRewards simulation failed");
   }
 
-  // Every leg of this fan-out is submitted SEQUENTIALLY within the SAME
-  // `driveRunOnce` pass (`run-advance.ts`'s `advanceRun` returns one
-  // `submit-leg` action per pending leg of a parallel step; the driver's
-  // own loop awaits each `submit` call in turn, never `Promise.all`), so
-  // all N legs' `creationTime` stamps land within the same short window
-  // regardless of N — submission is fast, MINING is the slow part, and
-  // `ttl` counts from each leg's own `creationTime`. A fixed step `ttl`
+  // Every leg of this fan-out is submitted within the SAME `driveRunOnce`
+  // pass (`run-advance.ts`'s `advanceRun` returns one `submit-leg` action
+  // per pending leg of a parallel step; the driver submits these with
+  // BOUNDED concurrency — docs/work/bounded-concurrent-leg-submission/
+  // design.md — never an unbounded `Promise.all` over the whole
+  // generation), so all N legs' `creationTime` stamps land within the same
+  // short window regardless of N, now tighter than before — submission is
+  // fast, MINING is the slow part, and `ttl` counts from each leg's own
+  // `creationTime`. A fixed step `ttl`
   // (sized for ONE transaction) silently drops this batch's tail once
   // total mining time exceeds it — see `pure/fanout-ttl.ts`'s own doc for
   // the full mechanism. Only the FAN-OUT legs need this: `fullLeg` above is

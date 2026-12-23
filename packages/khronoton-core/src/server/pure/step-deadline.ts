@@ -6,14 +6,19 @@
  * cost times count, a safety factor, floored at the step's own base value),
  * but scaling by a DIFFERENT bottleneck.
  *
- * See docs/work/aqp-evict-duplicate-legs/design.md for the full incident.
- * Summary: a parallel planner step's legs are submitted SEQUENTIALLY within
- * one `driveRunOnce` pass (`runs-driver.ts`'s `advanceRun` returns one
- * `submit-leg` action per pending leg; the driver's own loop awaits each
- * `submit` call in turn, never `Promise.all`) — `fanout-ttl.ts`'s own module
- * doc assumed this submission phase is "fast relative to mining," but a real
- * incident measured 144 legs taking ~11 minutes (~4.6s/leg) to submit alone,
- * well past the step's fixed 600s (10-minute) barrier deadline. Once the
+ * See docs/work/aqp-evict-duplicate-legs/design.md for the full incident
+ * (as it stood at the time: submission was strictly SEQUENTIAL then —
+ * `runs-driver.ts`'s `advanceRun` returns one `submit-leg` action per
+ * pending leg, and the driver's own loop awaited each `submit` call in
+ * turn, never `Promise.all`; docs/work/bounded-concurrent-leg-submission/
+ * design.md later moved this to BOUNDED concurrency, which only shrinks
+ * real submission time further — this deadline's own scaling, sized to the
+ * OLD fully-serial ~4.6s/leg figure below, stays a conservative, never-too-
+ * short upper bound under the newer, faster drain). `fanout-ttl.ts`'s own
+ * module doc assumed this submission phase is "fast relative to mining,"
+ * but a real incident measured 144 legs taking ~11 minutes (~4.6s/leg) to
+ * submit alone, well past the step's fixed 600s (10-minute) barrier
+ * deadline. Once the
  * deadline passes mid-submission, `pure/run-advance.ts`'s step 4 fires a
  * re-plan regardless of whether the still-open legs are merely slow (honestly
  * in flight) or genuinely stuck — and a planner that re-derives its plan from

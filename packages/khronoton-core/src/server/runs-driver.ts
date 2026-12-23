@@ -35,7 +35,13 @@
  */
 
 import type { ChainRuntime, Config, Database, KeyResolver, OnAudit } from "./seams.js";
-import { CLAIM_LEASE_MS, DEFAULT_MAX_REPLAN_ATTEMPTS, RUN_STEP_DEADLINE_MS } from "./seams.js";
+import {
+  CLAIM_LEASE_MS,
+  DEFAULT_MAX_REPLAN_ATTEMPTS,
+  DEFAULT_SUBMIT_CONCURRENCY,
+  RUN_STEP_DEADLINE_MS,
+} from "./seams.js";
+import { runWithBoundedConcurrency } from "./pure/bounded-concurrency.js";
 import {
   advanceRunStep,
   bumpRunAttempt,
@@ -951,12 +957,54 @@ export async function driveRunOnce(runId: string, now: Date, ctx: RunsDriverCtx)
 
     const actions = advanceRun(runState, legs, now, policy);
 
+    // Bounded-concurrent leg submission (docs/work/
+    // bounded-concurrent-leg-submission/design.md): a parallel step's
+    // pending legs used to submit strictly one at a time here — real
+    // production fan-outs (~500-750 legs) took ~1 hour to drain at
+    // ~4.4s/leg (build/sign/gas-station/send) even though the chain's own
+    // block capacity could absorb them far faster; the bottleneck was this
+    // loop's own submission CADENCE, never confirmation or block space.
+    // `advanceRun` itself only ever returns a HOMOGENEOUS `actions` array in
+    // practice (every `submit-leg` for a parallel step's pending legs, OR a
+    // single other-kind action — see `pure/run-advance.ts` step 7) — but
+    // this collapses only a MAXIMAL CONTIGUOUS run of `submit-leg` actions
+    // into one bounded-concurrency batch and still executes every OTHER
+    // action kind one at a time, in order, exactly as before, so a future
+    // change to `advanceRun` that mixes kinds in one array stays correct
+    // too: a following non-submit action never starts until its preceding
+    // submit batch has fully flushed.
+    //
+    // Per-leg safety is unaffected by running several `submit-leg` actions
+    // concurrently: each targets a DISTINCT `legIndex` (a parallel step's
+    // pending legs are independent by construction), so no two concurrent
+    // calls ever race the SAME leg's `claimLegForSubmit` guard — the
+    // existing claim-before-submit discipline (fenced by `claimedAt`, see
+    // docs/work/khronoton-stale-claim-recovery/design.md) is the actual
+    // correctness boundary here, completely unchanged by this. better-
+    // sqlite3 is synchronous/single-threaded within one process, so the
+    // concurrent `handleSubmitLeg` calls only ever actually interleave at
+    // their own `await executeCodexTransaction(...)` network call — never
+    // mid-DB-write.
+    const submitConcurrency = Math.max(1, ctx.config?.submitConcurrency ?? DEFAULT_SUBMIT_CONCURRENCY);
+
     let progressed = false;
-    for (const action of actions) {
-      // for...of with await, not Promise.all: a parallel step's multiple
-      // submit-leg actions must submit one at a time, never concurrently.
-      const mutated = await executeAction(action, run, step, stepLegs, allRunLegs, now, ctx);
-      if (mutated) progressed = true;
+    let actionIndex = 0;
+    while (actionIndex < actions.length) {
+      const action = actions[actionIndex];
+      if (action.kind === "submit-leg") {
+        let batchEnd = actionIndex;
+        while (batchEnd < actions.length && actions[batchEnd].kind === "submit-leg") batchEnd += 1;
+        const batch = actions.slice(actionIndex, batchEnd);
+        const results = await runWithBoundedConcurrency(batch, submitConcurrency, (batchedAction) =>
+          executeAction(batchedAction, run, step, stepLegs, allRunLegs, now, ctx),
+        );
+        if (results.some(Boolean)) progressed = true;
+        actionIndex = batchEnd;
+      } else {
+        const mutated = await executeAction(action, run, step, stepLegs, allRunLegs, now, ctx);
+        if (mutated) progressed = true;
+        actionIndex += 1;
+      }
     }
     if (!progressed) return;
   }

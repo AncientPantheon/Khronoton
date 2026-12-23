@@ -308,6 +308,8 @@ export interface Config {
   maxReplanAttempts?: number;
   /** See {@link CLAIM_LEASE_MS}. */
   claimLeaseMs?: number;
+  /** See {@link DEFAULT_SUBMIT_CONCURRENCY}. */
+  submitConcurrency?: number;
 }
 
 /** Default tick cadence (30s) — {@link Config.tickIntervalMs}. */
@@ -387,3 +389,21 @@ export const DEFAULT_MAX_REPLAN_ATTEMPTS = 3;
  * in docs/work/aqp-evict-duplicate-legs/design.md.
  */
 export const CLAIM_LEASE_MS = 60_000;
+
+/**
+ * Default max in-flight `submit-leg` calls for one parallel step's pending
+ * legs — {@link Config.submitConcurrency}. See docs/work/
+ * bounded-concurrent-leg-submission/design.md: a single large fan-out (a
+ * real production step fans to ~500-750 legs) used to submit strictly one
+ * at a time (~4.4s apiece — build/sign/gas-station/send), taking ~1 hour to
+ * drain a step that StoaChain's own block capacity could absorb in
+ * minutes — the hub's serial submission CADENCE was the bottleneck, never
+ * block capacity or confirmation. 20 is bounded, not unbounded (never
+ * `Promise.all`s an entire generation): large enough to capture essentially
+ * all the available speedup, small enough to avoid a thundering herd on the
+ * gas station (`DALOS.GAS_PAYER` sponsors every gasless leg) and the node's
+ * own `/send` endpoint. Effective value is clamped `>= 1` by
+ * `runWithBoundedConcurrency` itself (`pure/bounded-concurrency.ts`) — never
+ * hangs or throws on an omitted/zero/negative override.
+ */
+export const DEFAULT_SUBMIT_CONCURRENCY = 20;

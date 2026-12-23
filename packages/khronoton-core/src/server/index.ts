@@ -70,6 +70,7 @@ export {
   RUN_STEP_DEADLINE_MS,
   DEFAULT_MAX_REPLAN_ATTEMPTS,
   CLAIM_LEASE_MS,
+  DEFAULT_SUBMIT_CONCURRENCY,
 } from "./seams.js";
 
 // ── Pure helpers (T1.3 / T1.5) ───────────────────────────────────────────────

@@ -93,10 +93,14 @@ function isSaneCeiling(v: unknown): v is number {
  * simulate/fire/submit call with no caching at all, including every leg of
  * a fanned-out step (`ouronet.aqp-evict`/`ouronet.aqp-unstall` can produce
  * dozens) and every probe of `split-plan.ts`'s own multi-probe sizing pass
- * (up to ~7 per planning pass) — all serially (`driveRunOnce`'s own
- * `for...of`+`await` submit loop is deliberate, never `Promise.all`), within
- * ONE tick pass that `loop.ts`'s single `running` boolean gates for EVERY
- * other in-flight run and due cronoton that tick. The block gas limit
+ * (up to ~7 per planning pass) — a parallel step's own `submit-leg` calls
+ * now run with BOUNDED concurrency (docs/work/
+ * bounded-concurrent-leg-submission/design.md's `runWithBoundedConcurrency`,
+ * `runs-driver.ts`), which only makes this cache MORE valuable (several
+ * concurrent legs on the SAME chain can share one cached read instead of
+ * each issuing their own), within ONE tick pass that `loop.ts`'s single
+ * `running` boolean gates for EVERY other in-flight run and due cronoton
+ * that tick. The block gas limit
  * changes rarely, so a SHORT TTL (not a permanent cache, which could serve
  * a stale value indefinitely in a long-running process) eliminates the
  * redundant network chatter within one pass without that risk.

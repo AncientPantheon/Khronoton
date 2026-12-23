@@ -7,13 +7,16 @@
  * See docs/work/aqp-evict-scale-aware/design.md ("PART 3") for the full
  * rationale. Summary: `evictPlanner` (and any future planner that fans out
  * N independent legs) submits every leg of a `mode:'planner'` step's
- * current generation SEQUENTIALLY within one `driveRunOnce` pass
- * (`runs-driver.ts`'s `advanceRun` returns one `submit-leg` action per
- * pending leg; the driver's own `for...of` loop awaits each `submit` call
- * in turn, never `Promise.all`) — each leg's own `creationTime` is stamped
- * FRESH at that call (see `buildTransaction`'s own doc), but because pure
- * network submission is fast relative to MINING, all N legs' `creationTime`
- * values land within the same short window regardless of N. `ttl` is
+ * current generation within one `driveRunOnce` pass (`runs-driver.ts`'s
+ * `advanceRun` returns one `submit-leg` action per pending leg; the driver
+ * now submits these with BOUNDED concurrency — docs/work/
+ * bounded-concurrent-leg-submission/design.md's `runWithBoundedConcurrency`
+ * — not strictly one at a time as this comment used to claim, though still
+ * never an unbounded `Promise.all` over the whole generation) — each leg's
+ * own `creationTime` is stamped FRESH at that call (see `buildTransaction`'s
+ * own doc), and the now-FASTER submission only clusters all N legs'
+ * `creationTime` values more tightly, never more loosely, than the fully-
+ * serial case this module was originally sized for. `ttl` is
  * measured from EACH leg's own `creationTime`, not from when it actually
  * gets mined — so if the chain's own throughput means the FULL batch takes
  * longer to mine than one leg's configured `ttl`, legs mined after that

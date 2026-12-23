@@ -37,7 +37,7 @@ import { getYieldPool, upsertYield } from "./store/yields.js";
 import { YieldNotFoundError } from "./pure/yields.js";
 import * as executorModule from "./executor.js";
 import * as runAdvanceModule from "./pure/run-advance.js";
-import { CLAIM_LEASE_MS, RUN_STEP_DEADLINE_MS } from "./seams.js";
+import { CLAIM_LEASE_MS, DEFAULT_SUBMIT_CONCURRENCY, RUN_STEP_DEADLINE_MS } from "./seams.js";
 import type { ChainClient, ChainRuntime, KeyResolver, OnAudit } from "./seams.js";
 
 import {
@@ -2471,6 +2471,125 @@ describe(
       expect(getRun(runId, { db })!.status).toBe("succeeded");
       // Self-block cleared — a fresh run for the SAME cronoton is no longer blocked.
       expect(() => createRun({ codexCronotonId: "cc-1", stepCount: 1 }, { db })).not.toThrow();
+    });
+  },
+);
+
+describe(
+  "bounded-concurrent leg submission (docs/work/bounded-concurrent-leg-submission/design.md) — a parallel step's many pending legs submit with bounded concurrency instead of strictly one at a time",
+  () => {
+    /** Builds a parallel-mode step with `count` pre-inserted, never-submitted legs — the planner itself is never actually consulted (legs already exist, so `driveRunOnce`'s outer loop goes straight to submit/poll/advance, exactly like a genuine mid-fan-out resume). */
+    function insertParallelStepWithLegs(plannerName: string, count: number): string {
+      registerStepPlanner(plannerName, async () => ({ legs: [] }));
+      insertStep({ codexCronotonId: "cc-1", stepIndex: 0, mode: "planner", plannerName }, { db });
+      const runId = createRun({ codexCronotonId: "cc-1", stepCount: 1 }, { db });
+      for (let i = 0; i < count; i++) {
+        insertRunLeg(
+          { runId, stepIndex: 0, legIndex: i, definitionJson: JSON.stringify(makePlannedLeg(`(leg-${i})`)) },
+          { db },
+        );
+      }
+      return runId;
+    }
+
+    /** A `submit` mock whose resolution the test controls explicitly — every call pushes a resolver instead of resolving immediately, so the test can pump exactly one wave at a time and assert on `submit.mock.calls.length` between waves. */
+    function installControlledSubmit(): Array<() => void> {
+      const resolvers: Array<() => void> = [];
+      let counter = 0;
+      submit.mockImplementation(
+        () =>
+          new Promise((resolve) => {
+            resolvers.push(() => {
+              counter += 1;
+              resolve({ requestKey: `RK-${counter}` });
+            });
+          }),
+      );
+      pollRequestKeys.mockImplementation(async (keys: string[]) =>
+        Object.fromEntries(keys.map((k) => [k, { result: { status: "success" } }])),
+      );
+      currentClient = { dirtyRead, submit, listen, pollRequestKeys };
+      return resolvers;
+    }
+
+    it("never has more than submitConcurrency submit calls in flight at once, across multiple waves including a short final wave, and every leg eventually submits and confirms", async () => {
+      const K = 13;
+      const N = 4;
+      const runId = insertParallelStepWithLegs("rd-test-bounded-concurrency-1", K);
+      const resolvers = installControlledSubmit();
+
+      const drivePromise = driveRunOnce(runId, NOW, makeCtx({ config: { submitConcurrency: N } }));
+
+      let started = 0;
+      while (started < K) {
+        const expectedThisFar = Math.min(started + N, K);
+        for (let i = 0; i < 50 && submit.mock.calls.length < expectedThisFar; i++) {
+          await Promise.resolve();
+        }
+        // Never more than one wave's worth ahead of what's been resolved —
+        // the bound held even transiently, not just in the final tally.
+        expect(submit.mock.calls.length).toBe(expectedThisFar);
+        const wave = resolvers.splice(0, resolvers.length);
+        wave.forEach((resolve) => resolve());
+        started += wave.length;
+        await Promise.resolve();
+      }
+
+      await drivePromise;
+
+      const legs = listRunLegs(runId, { db });
+      expect(legs).toHaveLength(K);
+      expect(legs.every((l) => l.status === "confirmed")).toBe(true);
+      expect(submit).toHaveBeenCalledTimes(K);
+      expect(getRun(runId, { db })!.status).toBe("succeeded");
+    });
+
+    it("defaults to DEFAULT_SUBMIT_CONCURRENCY (20) when submitConcurrency is omitted from config", async () => {
+      const K = DEFAULT_SUBMIT_CONCURRENCY + 5; // enough to prove the pool reaches the REAL default, not some smaller accidental cap
+      const runId = insertParallelStepWithLegs("rd-test-bounded-concurrency-default", K);
+      const resolvers = installControlledSubmit();
+
+      const drivePromise = driveRunOnce(runId, NOW, makeCtx()); // no submitConcurrency override at all
+
+      let started = 0;
+      while (started < K) {
+        const expectedThisFar = Math.min(started + DEFAULT_SUBMIT_CONCURRENCY, K);
+        for (let i = 0; i < 50 && submit.mock.calls.length < expectedThisFar; i++) {
+          await Promise.resolve();
+        }
+        expect(submit.mock.calls.length).toBe(expectedThisFar);
+        const wave = resolvers.splice(0, resolvers.length);
+        wave.forEach((resolve) => resolve());
+        started += wave.length;
+        await Promise.resolve();
+      }
+
+      await drivePromise;
+      expect(submit).toHaveBeenCalledTimes(K);
+      expect(listRunLegs(runId, { db }).every((l) => l.status === "confirmed")).toBe(true);
+    });
+
+    it("clamps a zero/negative submitConcurrency UP to at least 1 — exactly one submit call in flight at a time, never zero concurrency (a hang) or unbounded", async () => {
+      const K = 3;
+      const runId = insertParallelStepWithLegs("rd-test-bounded-concurrency-clamp", K);
+      const resolvers = installControlledSubmit();
+
+      const drivePromise = driveRunOnce(runId, NOW, makeCtx({ config: { submitConcurrency: -5 } }));
+
+      for (let wave = 0; wave < K; wave++) {
+        for (let i = 0; i < 50 && submit.mock.calls.length <= wave; i++) {
+          await Promise.resolve();
+        }
+        expect(submit.mock.calls.length).toBe(wave + 1); // exactly one more than the last wave, never two at once
+        const toResolve = resolvers.splice(0, resolvers.length);
+        expect(toResolve).toHaveLength(1); // only ever one pending at a time
+        toResolve[0]();
+        await Promise.resolve();
+      }
+
+      await drivePromise;
+      expect(submit).toHaveBeenCalledTimes(K);
+      expect(listRunLegs(runId, { db }).every((l) => l.status === "confirmed")).toBe(true);
     });
   },
 );
