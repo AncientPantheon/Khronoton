@@ -41,8 +41,20 @@ export const CHAIN_GAS_PER_SECOND = 2_000_000 / 30;
  * never-underestimate problem — a too-short ttl silently drops legs, a
  * too-long one costs nothing (Chainweb's own max ttl is ~2 days, far above
  * any realistic batch).
+ *
+ * RE-DERIVED for Ouronet V80 (docs/work/v80-planner-surface/design.md): a
+ * ~40,000-gas `select` left `C_EvictSingleReward`'s own pay path, dropping
+ * its measured baseline cost from ~87,685 to ~47,679 gas (a ~45.6%
+ * reduction, confirmed directly against the hub-side handoff's own
+ * post-V80 measurement). No fresh "heaviest observed" multi-lane figure was
+ * available at the time of this re-derivation, so this constant applies
+ * that SAME measured reduction factor to the previous 150,000 value
+ * (150,000 * (47,679/87,685) ≈ 81,563) and rounds UP to a clean number —
+ * the never-underestimate direction this constant has always erred in. If
+ * a fresher heaviest-lane measurement becomes available, re-derive again
+ * from that instead of this approximation.
  */
-export const EVICT_HEAVY_LEG_GAS = 150_000;
+export const EVICT_HEAVY_LEG_GAS = 85_000;
 
 /** Chainweb's own protocol-level ttl ceiling (2 days), in seconds. */
 export const CHAINWEB_MAX_TTL_SECONDS = 2 * 24 * 60 * 60;

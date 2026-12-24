@@ -1,9 +1,14 @@
 /**
  * `khronoton-builtins-integration` — proves the worked example from
  * `docs/work/scan-then-fan-builtins/design.md` end-to-end: a real 3-step
- * chain using `khronoton.dirty-read` -> `khronoton.fan` -> the existing,
- * UNMODIFIED `ouronet.aqp-inject`, driven through `driveRunOnce` to a
- * `succeeded` run — against a REAL in-memory better-sqlite3 DB (never a
+ * chain using `khronoton.dirty-read` -> `khronoton.fan` -> the pre-existing
+ * `ouronet.aqp-inject` (unmodified AS OF this topic — later updated for
+ * Ouronet V80, docs/work/v80-planner-surface/design.md, collapsing its own
+ * two-candidate shape to one; this test's own point, proving the
+ * yield-carry mechanism rather than anything about `injectPlanner`'s
+ * internal shape, is unaffected by that later change), driven through
+ * `driveRunOnce` to a `succeeded` run — against a REAL in-memory
+ * better-sqlite3 DB (never a
  * SQL-string mock), mirroring `runs-driver.test.ts`'s own harness
  * (`installSchema`, `Database(":memory:")`, `seedCronoton`, the
  * `makeRuntime`/`makeResolver`/`makeCtx` fixtures, and the same
@@ -171,7 +176,7 @@ describe("khronoton built-ins end-to-end worked example (docs/work/scan-then-fan
     expect(getStepPlanner("ouronet.aqp-inject")).toBe(injectPlanner);
   });
 
-  it("step 0 (dirty-read) -> step 1 (fan) -> step 2 (ouronet.aqp-inject, unmodified) drives a 3-step chain to succeeded, with the stale-user yield genuinely carried into the fan's slices", async () => {
+  it("step 0 (dirty-read) -> step 1 (fan) -> step 2 (ouronet.aqp-inject) drives a 3-step chain to succeeded, with the stale-user yield genuinely carried into the fan's slices", async () => {
     const staleUsers = Array.from({ length: 25 }, (_, i) => `user-${i}`);
 
     insertStep(
@@ -270,14 +275,14 @@ describe("khronoton built-ins end-to-end worked example (docs/work/scan-then-fan
 
     // Pass 2: wire `pollRequestKeys` so the already-submitted step 1 legs
     // land as confirmed, clearing step 1's barrier and advancing into step 2
-    // (ouronet.aqp-inject, completely unmodified) — whose own
-    // `CC_InjectFinalize` probe succeeds (mocked here explicitly for
-    // clarity, mirroring runs-driver.test.ts's own equivalent chained-
-    // planner test; every other call this pass makes still falls back to
-    // the default success), builds exactly one leg, and — since
-    // `pollRequestKeys` is already wired before this call starts —
-    // driveRunOnce's own internal loop keeps going: it submits AND confirms
-    // that leg too, all within this one call, ending the run succeeded.
+    // (ouronet.aqp-inject) — whose own (post-V80) single `C_Inject` probe
+    // succeeds (mocked here explicitly for clarity, mirroring
+    // runs-driver.test.ts's own equivalent chained-planner test; every
+    // other call this pass makes still falls back to the default success),
+    // builds exactly one leg, and — since `pollRequestKeys` is already
+    // wired before this call starts — driveRunOnce's own internal loop
+    // keeps going: it submits AND confirms that leg too, all within this
+    // one call, ending the run succeeded.
     pollRequestKeys.mockResolvedValue({ "RK-1": { result: { status: "success" } } });
     currentClient = { dirtyRead, submit, listen, pollRequestKeys };
     dirtyRead.mockResolvedValueOnce({ result: { status: "success", data: null }, gas: 50_000 });
@@ -294,7 +299,12 @@ describe("khronoton built-ins end-to-end worked example (docs/work/scan-then-fan
       pactCode: string;
       payload: Record<string, unknown>;
     };
-    expect(injectDefinition.pactCode).toContain("CC_InjectFinalize");
+    expect(injectDefinition.pactCode).toContain("C_Inject");
+    // Plain .toContain("C_Inject") alone is substring-ambiguous: it would
+    // also pass against the pre-V80 "CC_Inject"/"CC_InjectFinalize" names.
+    // This is a secondary sanity check (the real planner ran); the
+    // authoritative exact-string regression guard lives in inject.test.ts.
+    expect(injectDefinition.pactCode).not.toContain("CC_Inject");
     expect(injectDefinition.payload).toEqual({
       patron: "k:patron-worked-example",
       executor: "Ѻ.executor-worked-example",

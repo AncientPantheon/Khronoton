@@ -816,8 +816,8 @@ describe("driveRunOnce — a 2-step run chains TWO DIFFERENT real registered pla
     expect(getRun(runId, { db })!.step_index).toBe(0);
 
     // Pass 2 — polling confirms step 0's leg, clearing its barrier and
-    // advancing to step 1, whose planner (inject) runs its own
-    // CC_InjectFinalize probe (succeeds) and submits its own leg — and
+    // advancing to step 1, whose planner (inject) runs its own (post-V80)
+    // single `C_Inject` probe (succeeds) and submits its own leg — and
     // since `pollRequestKeys` is ALREADY mocked to report success before
     // this call starts, `driveRunOnce`'s own internal "drive as far as it
     // will synchronously go" loop keeps going: it polls step 1's
@@ -836,7 +836,12 @@ describe("driveRunOnce — a 2-step run chains TWO DIFFERENT real registered pla
     expect(legs[1].step_index).toBe(1);
     expect(legs[1].status).toBe("confirmed");
     const injectDef = JSON.parse(legs[1].definition_json) as { pactCode: string; payload: Record<string, unknown> };
-    expect(injectDef.pactCode).toContain("CC_InjectFinalize");
+    expect(injectDef.pactCode).toContain("C_Inject");
+    // See khronoton-builtins-integration.test.ts for why this pairs with a
+    // .not.toContain("CC_Inject") — plain .toContain is substring-ambiguous
+    // against the pre-V80 entrypoint name; the authoritative exact-string
+    // regression guard lives in inject.test.ts.
+    expect(injectDef.pactCode).not.toContain("CC_Inject");
     expect(injectDef.payload).toEqual({
       patron: "k:patron-chain",
       executor: "Ѻ.executor-chain",
@@ -1485,8 +1490,8 @@ describe("driveRunOnce — step-to-step yield carry (docs/work/khronoton-step-yi
 
     // Pass 2 — polling confirms step 0's leg, advancing to step 1, whose
     // planner_params_json's {"$yield":"wrappedAmount"} placeholder is
-    // resolved to "50.0" BEFORE injectPlanner ever runs; its own
-    // CC_InjectFinalize probe succeeds, so its leg is built/submitted/
+    // resolved to "50.0" BEFORE injectPlanner ever runs; its own (post-V80)
+    // single `C_Inject` probe succeeds, so its leg is built/submitted/
     // confirmed all within this one call (driveRunOnce's own internal
     // "drive as far as it will synchronously go" loop).
     pollRequestKeys.mockResolvedValue({ "RK-1": { result: { status: "success" } } });
@@ -1500,7 +1505,12 @@ describe("driveRunOnce — step-to-step yield carry (docs/work/khronoton-step-yi
     expect(legs[0].status).toBe("confirmed");
     expect(legs[1].status).toBe("confirmed");
     const injectDef = JSON.parse(legs[1].definition_json) as { pactCode: string; payload: Record<string, unknown> };
-    expect(injectDef.pactCode).toContain("CC_InjectFinalize");
+    expect(injectDef.pactCode).toContain("C_Inject");
+    // See khronoton-builtins-integration.test.ts for why this pairs with a
+    // .not.toContain("CC_Inject") — plain .toContain is substring-ambiguous
+    // against the pre-V80 entrypoint name; the authoritative exact-string
+    // regression guard lives in inject.test.ts.
+    expect(injectDef.pactCode).not.toContain("CC_Inject");
     // The exact motivating case: inject's amount genuinely carried from
     // wrap's actual used amount, not independently re-probed or statically
     // pre-set.

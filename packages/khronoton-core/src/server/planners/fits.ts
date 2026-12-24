@@ -1,14 +1,17 @@
 /**
  * `khronoton.fits` — a GENERIC "simulate a primary call; on a gas-refusal
  * simulate failure, plan a declared fallback call instead; any other
- * simulate failure rethrows" built-in. This is `injectPlanner`'s own
- * existing `CC_InjectFinalize` → `CC_Inject` two-tier pattern (see
- * `inject.ts`'s own doc comment), generalized to two arbitrary
- * caller-supplied Pact calls instead of two hardcoded Ouronet entrypoints —
- * see docs/work/scan-then-fan-builtins/design.md's own `khronoton.fits`
- * section.
+ * simulate failure rethrows" built-in. This generalizes what used to be
+ * `injectPlanner`'s own `CC_InjectFinalize` → `CC_Inject` two-tier pattern
+ * (see `inject.ts`'s own doc comment — Ouronet V80 later collapsed that
+ * SPECIFIC pair into one entrypoint, `C_Inject`, removing the two-tier
+ * shape from `injectPlanner` itself; this built-in's own GENERIC
+ * two-arbitrary-calls shape is unaffected, since it names no Ouronet
+ * member of its own) to two arbitrary caller-supplied Pact calls instead of
+ * two hardcoded Ouronet entrypoints — see docs/work/scan-then-fan-builtins/
+ * design.md's own `khronoton.fits` section.
  *
- * Shape: unlike `injectPlanner`, which owns the specific
+ * Shape: unlike the OLD `injectPlanner`, which owned the specific
  * `InjectRequiresUnstallError` signal for its caller to react to, this
  * planner has no domain knowledge of either call — it only ever reports
  * "primary failed for a genuine (non-gas) reason" or "fallback also failed"

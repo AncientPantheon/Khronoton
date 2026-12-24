@@ -104,7 +104,7 @@ beforeEach(() => {
 });
 
 describe("injectPlanner", () => {
-  it("returns exactly one leg (CC_InjectFinalize) when the finalize simulation succeeds, with amount flowing through payload unmodified", async () => {
+  it("returns exactly one leg (C_Inject) when the simulation succeeds, with amount flowing through payload unmodified (post-V80: the ONLY candidate, no finalize/full pair anymore)", async () => {
     dirtyRead.mockResolvedValueOnce({ result: { status: "success", data: null }, gas: 50000 });
 
     const { legs } = normalizePlannerResult(await injectPlanner(makeStepRow(), makeCtx()));
@@ -117,7 +117,7 @@ describe("injectPlanner", () => {
     // from `payload` (env-data), never string-concatenated into the Pact
     // source itself.
     expect(legs[0].pactCode).toBe(
-      '(ouronet-ns.TS02-C3.AQP-FVT|CC_InjectFinalize (read-string "patron") (read-string "executor") ' +
+      '(ouronet-ns.TS02-C3.AQP-FVT|C_Inject (read-string "patron") (read-string "executor") ' +
         '(read-string "fvt-id") (read-string "reward-dptf-id") (read-decimal "amount"))',
     );
     expect(legs[0].payload).toEqual({
@@ -127,46 +127,15 @@ describe("injectPlanner", () => {
       "reward-dptf-id": "dptf-1",
       amount: "12.345",
     });
-    expect(dirtyRead).toHaveBeenCalledTimes(1);
+    expect(dirtyRead).toHaveBeenCalledTimes(1); // exactly one simulate — no second candidate to probe
   });
 
-  it("falls back to CC_Inject when CC_InjectFinalize fails for any reason, and CC_Inject succeeds", async () => {
-    dirtyRead
-      .mockResolvedValueOnce({ result: { status: "failure", error: { message: "stale stakers remain" } } })
-      .mockResolvedValueOnce({ result: { status: "success", data: null }, gas: 50000 });
-
-    const { legs } = normalizePlannerResult(await injectPlanner(makeStepRow(), makeCtx()));
-
-    expect(legs).toHaveLength(1);
-    // Exact match (not a `toContain("CC_Inject")` substring check, which
-    // would also pass for "CC_InjectFinalize") plus the full payload, same
-    // rigor as the finalize-success test above — this is a DIFFERENT
-    // entrypoint with its own argument list that deserves its own exact
-    // assertion, not just "not the other one."
-    expect(legs[0].pactCode).toBe(
-      '(ouronet-ns.TS02-C3.AQP-FVT|CC_Inject (read-string "patron") (read-string "executor") ' +
-        '(read-string "fvt-id") (read-string "reward-dptf-id") (read-decimal "amount"))',
-    );
-    expect(legs[0].payload).toEqual({
-      patron: "k:patron",
-      executor: "Ѻ.testexecutor",
-      "fvt-id": "fvt-1",
-      "reward-dptf-id": "dptf-1",
-      amount: "12.345",
-    });
-    expect(dirtyRead).toHaveBeenCalledTimes(2);
-  });
-
-  it("throws InjectRequiresUnstallError (not a plain Error) when CC_InjectFinalize fails AND CC_Inject is refused specifically for exceeding the gas ceiling", async () => {
-    dirtyRead
-      .mockResolvedValueOnce({ result: { status: "failure", error: { message: "stale stakers remain" } } })
-      // The executor's refuse-unmineable signal requires a SUCCESSFUL
-      // simulate whose measured gas exceeds the ceiling (runSimulate only
-      // reaches the gasUsed>ceiling check when `result.status !== "failure"`
-      // — Pact itself only reports a real cost for a run that didn't abort)
-      // — the distinguishable "insert an ouronet.aqp-unstall step first"
-      // case design.md calls for, not a generic chain-level failure.
-      .mockResolvedValueOnce({ result: { status: "success", data: null }, gas: 3_000_000 });
+  it("throws a plain Error (never InjectRequiresUnstallError — dead as of V80) when the C_Inject simulation fails for a gas-ceiling reason that USED TO trigger the old fallback-exhausted signal", async () => {
+    // A SUCCESSFUL simulate whose measured gas exceeds the ceiling — exactly
+    // the shape that used to throw `InjectRequiresUnstallError` pre-V80.
+    // There is no second candidate left to exhaust, so this must now be a
+    // plain failure, not that special-cased error.
+    dirtyRead.mockResolvedValueOnce({ result: { status: "success", data: null }, gas: 3_000_000 });
 
     let caught: unknown;
     try {
@@ -175,19 +144,13 @@ describe("injectPlanner", () => {
       caught = e;
     }
 
-    expect(caught).toBeInstanceOf(InjectRequiresUnstallError);
-    expect((caught as Error).message).toMatch(/fvt-1/);
-    expect((caught as Error).message).toMatch(/ouronet\.aqp-unstall/);
-    expect(dirtyRead).toHaveBeenCalledTimes(2);
+    expect(caught).not.toBeInstanceOf(InjectRequiresUnstallError);
+    expect(caught).toBeInstanceOf(Error);
+    expect(dirtyRead).toHaveBeenCalledTimes(1);
   });
 
-  it("throws a plain Error (never InjectRequiresUnstallError) when CC_InjectFinalize fails AND CC_Inject fails for a genuine non-gas reason", async () => {
-    dirtyRead
-      .mockResolvedValueOnce({ result: { status: "failure", error: { message: "stale stakers remain" } } })
-      // No numeric gasUsed on the second failure — a genuine Pact error, not
-      // a gas refusal, so this must never be treated as "needs an unstall
-      // step first."
-      .mockResolvedValueOnce({ result: { status: "failure", error: { message: "insufficient funds" } } });
+  it("throws a plain Error (never InjectRequiresUnstallError) when the C_Inject simulation fails for a genuine non-gas reason", async () => {
+    dirtyRead.mockResolvedValueOnce({ result: { status: "failure", error: { message: "insufficient funds" } } });
 
     let caught: unknown;
     try {
@@ -198,7 +161,7 @@ describe("injectPlanner", () => {
 
     expect(caught).not.toBeInstanceOf(InjectRequiresUnstallError);
     expect((caught as Error).message).toMatch(/insufficient funds/);
-    expect(dirtyRead).toHaveBeenCalledTimes(2);
+    expect(dirtyRead).toHaveBeenCalledTimes(1);
   });
 
   it("rejects with a configuration-error message when planner_params_json is missing fvtId, never calling the chain", async () => {
@@ -299,13 +262,13 @@ describe("injectPlanner", () => {
     expect(dirtyRead).not.toHaveBeenCalled();
   });
 
-  it("both candidate legs route through Talos (TS02-C3), never the core AQP-FVT module directly", async () => {
-    dirtyRead.mockResolvedValueOnce({ result: { status: "success" } }); // finalize succeeds
+  it("the one candidate leg routes through Talos (TS02-C3), never the core AQP-FVT module directly", async () => {
+    dirtyRead.mockResolvedValueOnce({ result: { status: "success" } });
 
     const { legs } = normalizePlannerResult(await injectPlanner(makeStepRow(), makeCtx()));
 
     expect(legs).toHaveLength(1);
-    expect(legs[0].pactCode).toContain("ouronet-ns.TS02-C3.AQP-FVT|CC_InjectFinalize");
-    expect(legs[0].pactCode).not.toContain("ouronet-ns.AQP-FVT.CC_InjectFinalize");
+    expect(legs[0].pactCode).toContain("ouronet-ns.TS02-C3.AQP-FVT|C_Inject");
+    expect(legs[0].pactCode).not.toContain("ouronet-ns.AQP-FVT.C_Inject");
   });
 });

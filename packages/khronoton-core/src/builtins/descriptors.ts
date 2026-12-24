@@ -144,7 +144,7 @@ export const BUILTIN_DESCRIPTORS: Record<string, BuiltinDescriptor> = {
     label: "Inject Reward",
     kind: "standalone",
     description:
-      "Injects a reward amount into an FVT patron's balance, trying the cheap CC_InjectFinalize path first and falling back to the heavier inline-repair CC_Inject when that fails.",
+      "Injects a reward amount into an FVT patron's balance via the single C_Inject entrypoint (Ouronet V80 collapsed the prior two-candidate finalize/full-inject shape into this one).",
     params: [
       { name: "fvtId", label: "FVT ID", type: "string", required: true },
       { name: "patronAccount", label: "Patron Account", type: "string", required: true },
@@ -162,7 +162,7 @@ export const BUILTIN_DESCRIPTORS: Record<string, BuiltinDescriptor> = {
     preview(params) {
       return {
         summary: `Inject ${params.amount} to fvt ${params.fvtId}`,
-        entrypoints: ["CC_InjectFinalize", "CC_Inject"],
+        entrypoints: ["C_Inject"],
       };
     },
   },

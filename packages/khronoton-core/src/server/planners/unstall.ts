@@ -4,6 +4,24 @@
  * different workspace entirely: `OuroborosNetwork/daimons/OuronetUI`. See
  * design.md's §C for the full port rationale.
  *
+ * PENDING RETIREMENT as of Ouronet V80 (docs/work/v80-planner-surface/
+ * design.md — NOT done in that release, deliberately DEFERRED to a
+ * coordinated future one): `Cp_FvtFixSlice`'s own write leg (built below)
+ * is NOT on `TS02-C3` after V80 — there is no replacement, because
+ * staleness is now structurally gone (both movable inputs propagate
+ * eagerly in the transaction that moves them). This planner is not
+ * currently broken in practice: the gate read (`URH_FvtStalePresentUsers`)
+ * is still live and this planner correctly short-circuits to zero legs
+ * whenever it returns empty, which it now always does — but IF that read
+ * ever returned a non-empty list again, the write leg below would fail
+ * with a chain-level `no such member` error with no numeric `gasUsed`,
+ * which `splitPlan`'s own probe only degrades gracefully when `gasUsed` IS
+ * a number — so it would throw out of `splitPlan` and fail the whole run
+ * rather than degrade cleanly. Retiring this planner is BREAKING for any
+ * consumer holding `ouronet.aqp-unstall` steps (coordinate step removal
+ * with each consumer FIRST); until that coordinated release, this file is
+ * intentionally left functionally unchanged.
+ *
  * Shape: unlike `evictPlanner`, the plan READ here (`URH_FvtStalePresentUsers`)
  * returns the raw item list to split, not a pre-built on-chain plan — the
  * actual leg-count decision is this planner's own, delegated whole to the

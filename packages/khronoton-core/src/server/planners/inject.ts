@@ -1,34 +1,48 @@
 /**
  * `ouronet.aqp-inject` — the "Inject Reward" step planner, ported from
  * OuronetUI's `fvtOwnerSpecs.tsx` (`INJECT_FINALIZE`) and `aqpConsumerSpecs.tsx`
- * (`INJECT_FVT`, the real `CC_Inject`/inline-repair entrypoint — it does NOT
- * live in `fvtOwnerSpecs.tsx` despite the similar naming) — a different
- * workspace entirely: `OuroborosNetwork/daimons/OuronetUI`. See design.md's
- * §D for the full port rationale.
+ * (`INJECT_FVT`, the real inline-repair entrypoint — it does NOT live in
+ * `fvtOwnerSpecs.tsx` despite the similar naming) — a different workspace
+ * entirely: `OuroborosNetwork/daimons/OuronetUI`. See design.md's §D for the
+ * original two-leg port rationale, now superseded (below).
  *
- * Shape: unlike `evictPlanner`, this planner has no on-chain plan read and no
- * same-step fan-out leg shape at all (see `InjectRequiresUnstallError`'s own
- * doc for why `evictPlanner`'s fan-out shape does not transfer here) — it
- * tries the cheap `CC_InjectFinalize` path first (correct once a preceding
- * `ouronet.aqp-unstall` step has already repaired every stale member in
- * slices), falls back to the heavier inline-repair `CC_Inject` when that
- * fails, and reports a genuine failure when BOTH fail — distinguishably,
- * when the second failure is specifically a gas refusal, so a caller can
- * react by inserting an `ouronet.aqp-unstall` step (see
- * `docs/work/inject-executor-fix/design.md`).
+ * UPDATED FOR OURONET V80 (docs/work/v80-planner-surface/design.md): V80
+ * collapsed FIVE AQP-FVT inject-family entrypoints into ONE —
+ * `AQP-FVT|CC_Inject`, `C_InjectCurrent`, `CCp_InjectFixChunk`,
+ * `CC_InjectFinalize`, `CCp_UnstaleAll`, and `MTX-AQP|2|CC_Inject` all became
+ * `AQP-FVT|C_Inject` (identical argument list to the old `CC_Inject`:
+ * `patron executor fvt-id reward-dptf-id amount`). The planner's OLD
+ * two-candidate shape existed specifically to decide, each pass, between a
+ * cheap "finalize" path (valid only once a preceding `ouronet.aqp-unstall`
+ * step had already repaired every stale member in slices) and a heavier
+ * inline-repair fallback — V80 made that decision moot: there is only ONE
+ * entrypoint left, and nothing left to page over (`ouronet.aqp-unstall`'s
+ * own staleness-repair target is now structurally impossible to reach,
+ * per that planner's own doc comment). This planner now simulates and
+ * returns exactly ONE `C_Inject` leg, unconditionally — never a decision
+ * between two candidates, never a same-step fan-out (unchanged from before:
+ * `C_Inject`'s cost is still driven by an inline loop running INSIDE one
+ * atomic Pact transaction, with no on-chain entrypoint splitting it into
+ * independent legs the way `URHC_BuildEvictPlans` hands `evictPlanner` a
+ * ready-made array).
  *
- * Talos routing (docs/work/aqp-planners-talos-routing/design.md): BOTH
- * candidate legs call `AQP-FVT` core entrypoints directly today, which fails
- * BOTH of Ouronet's client-call gates (no calling module on a direct exec,
- * and the exec code's prefix is absent from `GAS_PAYER`'s payable-module
- * whitelist). `TS02-C3` (Talos) is the only client-reachable path, so both
- * route through it — `AQP-FVT|CC_Inject`/`AQP-FVT|CC_InjectFinalize`, with the
- * `|` part of the literal function name, not a namespace separator.
- * Signatures are identical; this is a path change only. There is no plan
- * read here to also fix (unlike `unstall.ts`/`evict.ts`): both candidate legs
- * below are REAL future write transactions being simulated to decide which
- * one to submit, which correctly stays on `executeCodexTransaction`/
- * `preflightRead` — they genuinely need gas-sponsorship measurement, unlike
+ * Deliberately NOT referenced here, and not a rename of anything above —
+ * `AQP-FVT|C_InjectStream` (linear vesting, 1h-365d duration) is a genuinely
+ * NEW, separate entrypoint V80 also introduced; this planner has no linear-
+ * vesting use case today and does not touch it.
+ *
+ * Talos routing (docs/work/aqp-planners-talos-routing/design.md, still
+ * accurate post-V80): `AQP-FVT|C_Inject` is a core entrypoint called
+ * directly, which fails BOTH of Ouronet's client-call gates (no calling
+ * module on a direct exec, and the exec code's prefix is absent from
+ * `GAS_PAYER`'s payable-module whitelist). `TS02-C3` (Talos) is the only
+ * client-reachable path — `AQP-FVT|C_Inject`, with the `|` part of the
+ * literal function name, not a namespace separator. Signature is identical
+ * to the old `CC_Inject`; this is a path change only. There is no plan read
+ * here to also fix (unlike `unstall.ts`/`evict.ts`): the one candidate leg
+ * below is a REAL future write transaction being simulated before it is
+ * ever submitted, which correctly stays on `executeCodexTransaction`/
+ * `preflightRead` — it genuinely needs gas-sponsorship measurement, unlike
  * a pure on-chain plan read.
  */
 import { executeCodexTransaction } from "../executor.js";
@@ -48,28 +62,23 @@ function parseJson<T>(json: string | null, fallback: T): T {
 }
 
 /**
- * Thrown when `CC_InjectFinalize` fails (stale present users remain) AND the
- * heavier `CC_Inject` fallback is ALSO refused specifically for exceeding the
- * gas ceiling (a numeric `gasUsed` on an `{ok:false}` simulate result — the
- * executor's existing refuse-unmineable signal, the same one `evictPlanner`
- * reads to decide "fan out instead").
- *
- * `evictPlanner`'s fan-out shape does not transfer to inject: `CC_Inject`'s
- * cost is driven by an inline stale-user-fix loop that runs INSIDE one
- * atomic Pact transaction (confirmed against `05_FVT.pact`'s `CC_Inject`
- * body) — there is no on-chain entrypoint that splits `CC_Inject` itself
- * into independent legs the way `URHC_BuildEvictPlans` hands evict a
- * ready-made array of independent per-beneficiary legs. The real splitting
- * primitive (`Cp_FvtFixSlice`) is already used by `ouronet.aqp-unstall`,
- * but this package's chained-run engine submits every leg of ONE
- * `mode:'planner'` step in parallel with no serial-then-parallel mixing
- * within a single step (`run-advance.ts`'s `stepMode: 'parallel'` for every
- * planner step) — a single `injectPlanner` invocation cannot safely return
- * "N fix-slice legs, then one finalize leg": the finalize would race the
- * fix-slices and revert against stale state that has not yet landed. So
- * this error is a distinguishable SIGNAL for the caller to react to (insert
- * an `ouronet.aqp-unstall` step before this one in the chain), never a
- * same-step fan-out `injectPlanner` attempts itself.
+ * @deprecated Dead code as of Ouronet V80 (docs/work/v80-planner-surface/
+ * design.md) — kept EXPORTED ONLY for backward API compatibility (removing
+ * a public class is itself a breaking change this release deliberately
+ * avoids; see that design doc's own versioning discussion). `injectPlanner`
+ * below NEVER throws this anymore and never will again: V80 collapsed the
+ * two-candidate `CC_InjectFinalize`/`CC_Inject` shape this error existed to
+ * react to into a single `C_Inject` entrypoint with no fallback to react
+ * TO, and separately, the `ouronet.aqp-unstall` step this error used to
+ * recommend inserting no longer repairs anything reachable (its own target
+ * staleness is now structurally impossible — see `unstall.ts`'s own doc).
+ * A `catch (e) { if (e instanceof InjectRequiresUnstallError) ... }` site
+ * in a consumer is now permanently dead code too, but keeping the class
+ * importable means that consumer code does not need to change on THIS
+ * upgrade. Originally: thrown when `CC_InjectFinalize` failed (stale
+ * present users remained) AND the heavier `CC_Inject` fallback was ALSO
+ * refused specifically for exceeding the gas ceiling, as a distinguishable
+ * signal to insert an `ouronet.aqp-unstall` step before this one.
  */
 export class InjectRequiresUnstallError extends Error {
   constructor(fvtId: string) {
@@ -86,7 +95,8 @@ interface InjectPlannerParams {
   patronAccount: string;
   /**
    * A glyph Ouronet account (`Ѻ.…`/`Σ.…`), NEVER a native `k:` account — this
-   * is the DPTF-debited token source `CC_Inject`/`CC_InjectFinalize` name
+   * is the DPTF-debited token source `C_Inject` (the post-V80 collapse of
+   * `CC_Inject`/`CC_InjectFinalize`, among others) names
    * `executor` (confirmed against `04_RPS.pact`'s `XI_FvtInjectCore`:
    * `(ref-TFT::C_Transfer patron injector AQP|SC_NAME reward-dptf-id amount
    * true)`, where `injector` is the inject's own `executor`). DPTF balances
@@ -114,15 +124,16 @@ interface InjectPlannerParams {
  *    `step.planner_params_json`. `executor` is a required glyph Ouronet
  *    account, rejected if empty or `k:`-prefixed (see
  *    `InjectPlannerParams.executor`'s own doc for why).
- * 2. Probe `CC_InjectFinalize` as one candidate leg; a successful simulate
- *    → exactly that one leg.
- * 3. Else probe `CC_Inject` (same five env-data fields); a successful
- *    simulate → exactly that one leg.
- * 4. Else — never fans out within this one step, never silently succeeds:
- *    a numeric `gasUsed` on the second failure throws the distinguishable
- *    `InjectRequiresUnstallError` (see that class's own doc for why); any
- *    OTHER second-failure reason rethrows the existing generic error,
- *    unchanged.
+ * 2. Build the SINGLE `C_Inject` candidate leg and simulate it — a
+ *    successful simulate → exactly that one leg. Post-V80
+ *    (docs/work/v80-planner-surface/design.md), there is no second
+ *    candidate to fall back to: unconditional, never a decision between
+ *    two entrypoints.
+ * 3. A failed simulate — for ANY reason, gas-related or not — rethrows a
+ *    plain `Error` with the real simulate failure message. Never fans out
+ *    within this one step, never silently succeeds, and never throws
+ *    `InjectRequiresUnstallError` (dead as of V80 — see that class's own
+ *    `@deprecated` doc).
  */
 export const injectPlanner: StepPlanner = async (
   step: CodexCronotonStepRow,
@@ -203,20 +214,10 @@ export const injectPlanner: StepPlanner = async (
     amount,
   };
 
-  const finalizeLeg: PlannedLeg = {
-    pactCode: `(${talos}.AQP-FVT|CC_InjectFinalize (read-string "patron") (read-string "executor") (read-string "fvt-id") (read-string "reward-dptf-id") (read-decimal "amount"))`,
-    config,
-    payload,
-    gasPayer,
-    signers,
-  };
-  const finalizeResult = await executeCodexTransaction(finalizeLeg, "simulate", executorCtx);
-  if (finalizeResult.ok) {
-    return [finalizeLeg];
-  }
-
+  // Post-V80: the ONE remaining candidate leg — no finalize/full-inject
+  // pair to choose between anymore (see this module's own top doc comment).
   const injectLeg: PlannedLeg = {
-    pactCode: `(${talos}.AQP-FVT|CC_Inject (read-string "patron") (read-string "executor") (read-string "fvt-id") (read-string "reward-dptf-id") (read-decimal "amount"))`,
+    pactCode: `(${talos}.AQP-FVT|C_Inject (read-string "patron") (read-string "executor") (read-string "fvt-id") (read-string "reward-dptf-id") (read-decimal "amount"))`,
     config,
     payload,
     gasPayer,
@@ -227,16 +228,11 @@ export const injectPlanner: StepPlanner = async (
     return [injectLeg];
   }
 
-  // Never fans out within this one step, never silently succeeds. A numeric
-  // `gasUsed` is the executor's own refuse-unmineable signal — the
-  // distinguishable case a caller can react to (see
-  // `InjectRequiresUnstallError`'s own doc for why this planner cannot fan
-  // out itself). Any OTHER second-failure reason rethrows the existing
-  // generic error, unchanged.
-  if (typeof injectResult.gasUsed === "number") {
-    throw new InjectRequiresUnstallError(fvtId);
-  }
-  throw new Error(injectResult.error ?? "CC_Inject simulation failed");
+  // Never fans out within this one step, never silently succeeds, and never
+  // throws `InjectRequiresUnstallError` (dead as of V80 — no fallback left
+  // to react to a gas refusal by trying). Always a plain `Error` with the
+  // real simulate failure message, whatever the reason.
+  throw new Error(injectResult.error ?? "C_Inject simulation failed");
 };
 
 registerStepPlanner("ouronet.aqp-inject", injectPlanner);

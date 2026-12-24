@@ -73,7 +73,7 @@ describe("params match the real planner interfaces (exact set equality)", () => 
 });
 
 describe("preview() reports the real entrypoint(s), in the real try-this-then-that order", () => {
-  it("ouronet.aqp-inject previews the finalize-then-inject fallback order", () => {
+  it("ouronet.aqp-inject previews the single post-V80 C_Inject entrypoint", () => {
     const preview = BUILTIN_DESCRIPTORS["ouronet.aqp-inject"].preview?.({
       fvtId: "fvt-1",
       patronAccount: "k:patron",
@@ -84,7 +84,7 @@ describe("preview() reports the real entrypoint(s), in the real try-this-then-th
 
     expect(preview).toEqual({
       summary: "Inject 5.0 to fvt fvt-1",
-      entrypoints: ["CC_InjectFinalize", "CC_Inject"],
+      entrypoints: ["C_Inject"],
     });
   });
 
