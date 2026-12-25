@@ -34,11 +34,20 @@
  * `RunsDriverCtx` below would create a circular import.
  */
 
-import type { ChainRuntime, Config, Database, KeyResolver, OnAudit } from "./seams.js";
+import type {
+  ChainClient,
+  ChainRuntime,
+  Config,
+  Database,
+  KeyResolver,
+  OnAudit,
+  PythiaBroadcastResult,
+} from "./seams.js";
 import {
   CLAIM_LEASE_MS,
   DEFAULT_MAX_REPLAN_ATTEMPTS,
   DEFAULT_SUBMIT_CONCURRENCY,
+  PYTHIA_BROADCAST_MAX_LEGS,
   RUN_STEP_DEADLINE_MS,
 } from "./seams.js";
 import { runWithBoundedConcurrency } from "./pure/bounded-concurrency.js";
@@ -46,26 +55,29 @@ import {
   advanceRunStep,
   bumpRunAttempt,
   getRun,
+  getRunLegByReferenceTag,
   insertRunLeg,
   listInFlightRuns,
   listRunLegs,
   listStrandedSubmittedLegs,
   claimLegForSubmit,
+  recoverExpiredBatchLeg,
   releaseExpiredLegClaims,
   releaseLegClaim,
   markLegConfirmed,
   markLegFailed,
   markLegSubmitted,
   markRunTerminal,
+  setLegBatchId,
   touchRunDeadline,
   type CodexCronotonRunLegRow,
   type CodexCronotonRunRow,
 } from "./store/runs.js";
 import { listStepsForCronoton, type CodexCronotonStepRow } from "./store/steps.js";
-import { RunLegAlreadyExistsError } from "./store/errors.js";
+import { LegNotSubmittedError, RunLegAlreadyExistsError } from "./store/errors.js";
 import { stepRowToDefinition } from "./store/mappers.js";
 import { getYieldPool, upsertYield } from "./store/yields.js";
-import { executeCodexTransaction } from "./executor.js";
+import { buildAndSignForDelivery, executeCodexTransaction, hasPythiaBatchCapability } from "./executor.js";
 import { resolvePlannerFor, normalizePlannerResult } from "./planners/registry.js";
 import { resolveSingleStepPayload } from "./pure/yields.js";
 import { advanceRun, type LegState, type RunAction, type RunPolicy, type RunState } from "./pure/run-advance.js";
@@ -722,6 +734,12 @@ async function handleReplanStepInner(
           legIndex: startLegIndex + i,
           definitionJson: JSON.stringify(leg),
           attempt: newAttempt,
+          // docs/work/pythia-batch-routing/design.md §3 — generated once, at
+          // leg-creation time, ONLY for the fan-out path (never the
+          // `mode:'single'` leg below, which can never go through Pythia's
+          // batch surface), so a later `expiredUndelivered` batch-status
+          // entry can be mapped back to the exact leg that needs rebuilding.
+          referenceTag: `cronoton-${run.codex_cronoton_id}-run-${run.id}-tx-${startLegIndex + i}`,
         },
         { db: ctx.db },
       );
@@ -811,6 +829,215 @@ async function handleFailRun(run: CodexCronotonRunRow, reason: string, ctx: Runs
     detail: { codexCronotonId: run.codex_cronoton_id, stepIndex: run.step_index, reason },
   });
   return true;
+}
+
+/**
+ * Pythia-capable route for a collapsed batch of `submit-leg` actions
+ * (docs/work/pythia-batch-routing/design.md §4), called instead of
+ * `runWithBoundedConcurrency` when `driveRunOnce`'s own call site has already
+ * confirmed the batch's chain supports `openBatch`/`broadcast` AND the batch
+ * has more than one leg. Mirrors `handleSubmitLeg`'s own claim-before-build,
+ * fencing-token, and release-on-failure invariants for every leg it touches,
+ * one `claimedAt` reused for the whole batch (the same single-`now`-per-pass
+ * pattern `driveRunOnce` already threads through everything else).
+ *
+ * (1) Claims every leg in the batch. (2) For every successfully-claimed leg,
+ * SEQUENTIALLY (never concurrently — see design.md's "Out of scope": this
+ * topic only reduces HTTP calls TO PYTHIA, not local build/sign latency)
+ * parses its stored definition and calls `buildAndSignForDelivery` — a leg
+ * whose parse or build/sign fails releases its own claim immediately and is
+ * excluded from delivery entirely, auditing the SAME
+ * `codex_cronoton_run_leg.submit_failed` event `handleSubmitLeg` emits on its
+ * own submit failure, for parity. Never blocks the rest of the batch. (3) If
+ * nothing survived, returns `false` — every claim was already released, there
+ * is nothing left to deliver. (4) Delivers every surviving leg's signed
+ * command in ONE call — `client.broadcast` for a batch of
+ * {@link PYTHIA_BROADCAST_MAX_LEGS} (default) or fewer survivors, or the
+ * `openBatch`/`appendToBatch`/`finalizeBatch` lifecycle above that (chunking
+ * inside `appendToBatch` is the adapter's own concern). (5) `broadcast`'s own
+ * response is read per-survivor — `requestKeys[i] === null` or `i` in
+ * `excludedByGas` means that specific cmd was never actually delivered, and
+ * its claim is released rather than marked submitted (verification spec
+ * addendum §B); the batch lifecycle has no such per-item signal and marks
+ * every survivor submitted, relying on the unchanged `pollRequestKeys` path
+ * for real confirmation. A bookkeeping failure AFTER successful delivery
+ * (phase 2) never releases a claim — only a delivery failure (phase 1) does.
+ * (5) On delivery success, marks every surviving leg `submitted` with its own
+ * locally-derived request key (plus `setLegBatchId` for the batch-lifecycle
+ * path); on delivery failure, releases every surviving leg's claim instead,
+ * leaving them `pending` for a later pass — never marking any of them
+ * `submitted`. Never throws, matching `handleSubmitLeg`'s own never-throws
+ * posture for a submit failure.
+ */
+async function submitBatchViaPythia(
+  batch: ReadonlyArray<Extract<RunAction, { kind: "submit-leg" }>>,
+  run: CodexCronotonRunRow,
+  stepLegs: readonly CodexCronotonRunLegRow[],
+  now: Date,
+  ctx: RunsDriverCtx,
+): Promise<boolean> {
+  const claimedAt = now.toISOString();
+
+  interface Survivor {
+    legId: string;
+    legIndex: number;
+    cmd: unknown;
+    requestKey: string;
+    chainId: string;
+    client: ChainClient;
+    referenceTag: string | null | undefined;
+  }
+  const survivors: Survivor[] = [];
+
+  const auditSubmitFailed = (legId: string, legIndex: number, error: string) =>
+    ctx.onAudit({
+      action: "codex_cronoton_run_leg.submit_failed",
+      result: "failure",
+      targetKind: "codex_cronoton_run_leg",
+      targetId: legId,
+      detail: { runId: run.id, stepIndex: run.step_index, legIndex, error },
+    });
+
+  for (const action of batch) {
+    const leg = stepLegs.find((l) => l.leg_index === action.legIndex);
+    if (!leg) continue; // defensive — mirrors handleSubmitLeg's own not_found guard
+    if (!claimLegForSubmit(leg.id, claimedAt, { db: ctx.db })) continue; // lost the race
+
+    try {
+      const definition = parseLegDefinition(leg.definition_json);
+      const built = await buildAndSignForDelivery(definition, {
+        runtime: ctx.runtime,
+        resolver: ctx.resolver,
+        config: ctx.config,
+      });
+      if (!built.ok || !built.requestKey) {
+        releaseLegClaim(leg.id, claimedAt, { db: ctx.db });
+        await auditSubmitFailed(
+          leg.id,
+          leg.leg_index,
+          !built.ok ? built.error : "buildAndSignForDelivery did not derive a request key",
+        );
+        continue;
+      }
+      survivors.push({
+        legId: leg.id,
+        legIndex: leg.leg_index,
+        cmd: built.signed,
+        requestKey: built.requestKey,
+        chainId: built.chainId,
+        client: built.client,
+        referenceTag: leg.reference_tag,
+      });
+    } catch (err) {
+      releaseLegClaim(leg.id, claimedAt, { db: ctx.db });
+      await auditSubmitFailed(leg.id, leg.leg_index, err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  if (survivors.length === 0) return false; // every claim already released above — nothing to deliver
+
+  // Every survivor shares one chainId/client (the batch's own capability
+  // check already confirmed this before this function was ever called) — the
+  // LAST one resolved is equally valid to deliver through, since each was
+  // freshly created from the same chainId/runtime and is capability-
+  // equivalent (see design.md §4).
+  const { client, chainId } = survivors[survivors.length - 1];
+  const cmds = survivors.map((s) => s.cmd);
+  const referenceTags = survivors.map((s) => s.referenceTag ?? undefined);
+  const broadcastMaxLegs = Math.max(1, ctx.config?.pythiaBroadcastMaxLegs ?? PYTHIA_BROADCAST_MAX_LEGS);
+
+  // PHASE 1 — DELIVERY. A failure HERE means nothing was delivered at all
+  // (the `broadcast` call itself rejected, or the batch lifecycle never
+  // reached a successful `finalizeBatch`) — every survivor's claim is
+  // released so a later pass retries them, exactly as before. Once this
+  // phase resolves successfully, at least some of these transactions have
+  // genuinely reached Pythia's custody/the fleet — a LATER failure (phase 2,
+  // below) must never again release a claim wholesale, or a leg whose
+  // transaction already landed would be rebuilt and redelivered as a real
+  // double-submission. This split is the fix for a review-confirmed
+  // CRITICAL finding: the original single try/catch wrapped BOTH delivery
+  // AND the bookkeeping loop, so a `markLegSubmitted` throw on survivor #5
+  // (e.g. a concurrent `driveRunOnce` caller or the stale-claim-lease sweep
+  // racing this exact leg's claim — both real, already-documented
+  // possibilities elsewhere in this file) released EVERY survivor's claim,
+  // including ones already genuinely delivered by the one successful
+  // `broadcast`/`finalizeBatch` call moments earlier.
+  let delivery:
+    | { kind: "broadcast"; result: PythiaBroadcastResult }
+    | { kind: "batch"; batchId: string };
+  try {
+    if (survivors.length <= broadcastMaxLegs) {
+      const result = await client.broadcast!(cmds, referenceTags);
+      delivery = { kind: "broadcast", result };
+    } else {
+      const opened = await client.openBatch!(chainId);
+      await client.appendToBatch!(opened.batchId, cmds, referenceTags);
+      await client.finalizeBatch!(opened.batchId, cmds.length);
+      delivery = { kind: "batch", batchId: opened.batchId };
+    }
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    for (const s of survivors) {
+      releaseLegClaim(s.legId, claimedAt, { db: ctx.db });
+      await auditSubmitFailed(s.legId, s.legIndex, `Pythia delivery failed: ${message}`);
+    }
+    return false;
+  }
+
+  // PHASE 2 — BOOKKEEPING. Delivery has ALREADY happened (phase 1 above
+  // succeeded) — recording it locally is now a separate concern with
+  // different failure semantics. For `broadcast`, Pythia's own response is
+  // authoritative per-cmd: `requestKeys[i] === null`, or `i` present in
+  // `excludedByGas`, means that SPECIFIC cmd genuinely never reached a node
+  // (verification spec addendum §B) — safe and correct to release THAT
+  // leg's claim for a later pass to rebuild/retry, since nothing was
+  // delivered for it specifically. Every delivered leg's own
+  // `markLegSubmitted`/`setLegBatchId` failure is isolated per-leg, audited,
+  // and its claim is deliberately left in place (never released) — mirrors
+  // `handleSubmitLeg`'s own existing precedent of never releasing a claim
+  // after a successful submit — and does not stop the loop from correctly
+  // recording every OTHER survivor. The batch-lifecycle path (`kind:
+  // "batch"`) has no per-item signal at all at this point (append/finalize
+  // only ever return aggregate counts) — every survivor is recorded,
+  // matching this design's existing reliance on the unchanged
+  // `pollRequestKeys` path (against the real chain, not Pythia) for genuine
+  // per-leg confirmation later.
+  let progressed = false;
+  for (let i = 0; i < survivors.length; i++) {
+    const s = survivors[i];
+    let notDelivered = false;
+    let requestKey = s.requestKey;
+    if (delivery.kind === "broadcast") {
+      const fromPythia = delivery.result.requestKeys[i];
+      const excluded = delivery.result.excludedByGas.includes(i);
+      if (fromPythia == null || excluded) {
+        notDelivered = true;
+      } else {
+        requestKey = fromPythia;
+      }
+    }
+    if (notDelivered) {
+      releaseLegClaim(s.legId, claimedAt, { db: ctx.db });
+      await auditSubmitFailed(
+        s.legId,
+        s.legIndex,
+        "Pythia broadcast did not deliver this cmd (null requestKey or excludedByGas) — never offered to, or rejected by, every reachable target",
+      );
+      continue;
+    }
+    try {
+      markLegSubmitted(s.legId, { requestKey, chainId: s.chainId, claimedAt }, { db: ctx.db });
+      if (delivery.kind === "batch") setLegBatchId(s.legId, delivery.batchId, { db: ctx.db });
+      progressed = true;
+    } catch (err) {
+      await auditSubmitFailed(
+        s.legId,
+        s.legIndex,
+        `delivered to Pythia but failed to record locally (claim deliberately left in place, NOT released, to avoid redelivering an already-delivered transaction): ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
+  }
+  return progressed;
 }
 
 /** Execute one `RunAction`, returning `true` iff it performed a store write. */
@@ -994,11 +1221,44 @@ export async function driveRunOnce(runId: string, now: Date, ctx: RunsDriverCtx)
       if (action.kind === "submit-leg") {
         let batchEnd = actionIndex;
         while (batchEnd < actions.length && actions[batchEnd].kind === "submit-leg") batchEnd += 1;
-        const batch = actions.slice(actionIndex, batchEnd);
-        const results = await runWithBoundedConcurrency(batch, submitConcurrency, (batchedAction) =>
-          executeAction(batchedAction, run, step, stepLegs, allRunLegs, now, ctx),
-        );
-        if (results.some(Boolean)) progressed = true;
+        const batch = actions.slice(actionIndex, batchEnd) as Array<Extract<RunAction, { kind: "submit-leg" }>>;
+
+        // Pythia-capable routing (docs/work/pythia-batch-routing/design.md
+        // §4): a batch of more than one leg, all sharing one chain (every
+        // leg of one step always does — design.md's documented assumption),
+        // whose resolved `ChainClient` actually supports `openBatch`/
+        // `broadcast`, routes through `submitBatchViaPythia` instead of one
+        // bounded-concurrency pool of per-leg `submit` calls below. A
+        // single-leg batch, an unresolvable chain id (e.g. the FIRST leg's
+        // own stored definition is malformed), or a client lacking either
+        // capability falls through to the EXISTING, unchanged
+        // `runWithBoundedConcurrency` call — the only behavior-preserving
+        // path for every caller that doesn't configure Pythia.
+        let pythiaCapable = false;
+        if (batch.length > 1) {
+          const firstLeg = stepLegs.find((l) => l.leg_index === batch[0].legIndex);
+          let batchChainId: string | undefined;
+          try {
+            batchChainId = firstLeg ? parseLegDefinition(firstLeg.definition_json).config.chainId : undefined;
+          } catch {
+            batchChainId = undefined;
+          }
+          if (batchChainId) {
+            pythiaCapable = await hasPythiaBatchCapability(
+              { runtime: ctx.runtime, resolver: ctx.resolver, config: ctx.config },
+              batchChainId,
+            );
+          }
+        }
+
+        if (pythiaCapable) {
+          if (await submitBatchViaPythia(batch, run, stepLegs, now, ctx)) progressed = true;
+        } else {
+          const results = await runWithBoundedConcurrency(batch, submitConcurrency, (batchedAction) =>
+            executeAction(batchedAction, run, step, stepLegs, allRunLegs, now, ctx),
+          );
+          if (results.some(Boolean)) progressed = true;
+        }
         actionIndex = batchEnd;
       } else {
         const mutated = await executeAction(action, run, step, stepLegs, allRunLegs, now, ctx);
@@ -1122,4 +1382,171 @@ export async function reconcileStrandedLegs(
   }
 
   return { confirmed, failed };
+}
+
+/**
+ * Reconcile every `submitted` leg whose Pythia-custodied BATCH delivery has
+ * genuinely EXPIRED while still in Pythia's own queue (docs/work/
+ * pythia-batch-recovery/design.md) — the companion sweep to
+ * {@link reconcileStrandedLegs} for the OTHER way a `submitted` leg can get
+ * permanently stuck: Pythia's own custody is not the same thing as
+ * "will eventually mine," and an item whose signed `ttl` lapses in its
+ * queue is reported back as `expiredUndelivered` on that batch's status
+ * read, never as a `pollRequestKeys` result (the transaction was never
+ * actually offered to a node, so the real chain has nothing to confirm or
+ * fail). A host calls this on its own periodic cadence — same host-driven
+ * posture as {@link reconcileStrandedLegs}/{@link advanceInFlightRunsOnce},
+ * this package does not wire one itself.
+ *
+ * (1) Reuses {@link listStrandedSubmittedLegs} (every `submitted` leg with a
+ * request key, across ALL runs, including an already-terminal one),
+ * filtered in-process to `batch_id != null` — no new store query for a
+ * subset of the same rows. (2) Grouped by `batch_id` (every leg of one
+ * batch shares one `chain_id`, the same invariant `submitBatchViaPythia`
+ * already relies on), so `client.getBatchStatus` is called once per
+ * distinct batch, mirroring {@link reconcileStrandedLegs}'s own "poll once
+ * per chain, not once per leg" economy — here, "poll the batch, not the
+ * keys." A batch is skipped entirely (no throw) if the resolved client
+ * lacks `getBatchStatus` this pass (a host's chain-client config could
+ * change between submit and now), and one batch's `getBatchStatus` failure
+ * is isolated from every other batch's — a single Pythia outage must never
+ * block reconciling every OTHER batch in the same sweep call. (3) Each
+ * `expiredUndelivered` entry with a `referenceTag` is mapped back to its
+ * leg via {@link getRunLegByReferenceTag}; an entry with no tag, or a tag
+ * matching no known leg, is skipped silently — the spec's own documented
+ * "never tagged" case, which can only arise from a foreign/pre-existing
+ * tag-less batch item this package never created. The leg is RE-CHECKED at
+ * this point to still be `submitted` under THIS SAME `batch_id` — it may
+ * have already resolved via the ordinary `handlePoll`/chain-poll path, or
+ * already been recovered by a previous, concurrent sweep call — the exact
+ * same fencing discipline {@link releaseLegClaim}/`markLegSubmitted` already
+ * apply elsewhere in this file. (4) Branches on the OWNING RUN's own
+ * status, the one genuinely new decision this sweep introduces: a run
+ * still live (`planning`/`awaiting`/`advancing`) gets its leg reset back to
+ * `pending` via {@link recoverExpiredBatchLeg} — the exact inverse of
+ * `markLegSubmitted`, plus the batch linkage — so the NEXT `driveRunOnce`
+ * pass naturally re-claims it and calls `buildAndSignForDelivery` again, a
+ * genuinely fresh transaction (new `creationTime`/`ttl`/hash, re-signed),
+ * never the expired signed command; a run that is missing or already
+ * terminal (`succeeded`/`failed`/`abandoned`) instead gets
+ * {@link markLegFailed} — resetting to `pending` here would be actively
+ * wrong, since nothing will ever drive a terminal run again
+ * ({@link advanceInFlightRunsOnce} never revisits one), so the leg would sit
+ * `pending` forever, inert and misleading. `markLegFailed`'s own
+ * {@link LegNotSubmittedError} (thrown if the leg resolved via a totally
+ * different race between the lookup above and this write) is swallowed as
+ * a safe no-op — this file's existing posture elsewhere never lets a lost
+ * race become an unhandled throw. Both outcomes are audited with a clear,
+ * distinct action name (`codex_cronoton_run_leg.pythia_expired_recovered` /
+ * `codex_cronoton_run_leg.pythia_expired_on_terminal_run`), matching the
+ * existing `codex_cronoton_run_leg.submit_failed` naming convention.
+ *
+ * Deliberately does NOT write yields the way {@link handlePoll} does for a
+ * live run's `mode:'single'` step, mirroring {@link reconcileStrandedLegs}'s
+ * own same omission and reasoning — see its doc comment.
+ */
+export async function reconcileExpiredBatchLegs(
+  ctx: RunsDriverCtx,
+): Promise<{ recovered: number; failed: number }> {
+  const strandedWithBatch = listStrandedSubmittedLegs({ db: ctx.db }).filter((l) => l.batch_id != null);
+
+  const byBatch = new Map<string, CodexCronotonRunLegRow[]>();
+  for (const leg of strandedWithBatch) {
+    const batchId = leg.batch_id as string;
+    const group = byBatch.get(batchId) ?? [];
+    group.push(leg);
+    byBatch.set(batchId, group);
+  }
+
+  let recovered = 0;
+  let failed = 0;
+  for (const [batchId, legsForBatch] of byBatch) {
+    const chainId = legsForBatch[0].chain_id;
+    if (!chainId) continue; // defensive — markLegSubmitted always sets both together
+
+    const client = ctx.runtime.createClient(ctx.runtime.getPactUrl(chainId));
+    if (!client.getBatchStatus) continue; // this pass's chain client doesn't support batch status reads
+
+    let status;
+    try {
+      status = await client.getBatchStatus(batchId);
+    } catch {
+      // One batch's poll failure must never stop the sweep from
+      // reconciling every OTHER batch in the same call.
+      continue;
+    }
+
+    for (const entry of status.expiredUndelivered) {
+      if (entry.referenceTag == null) continue;
+      const leg = getRunLegByReferenceTag(entry.referenceTag, { db: ctx.db });
+      if (!leg) continue; // foreign/stale tag — nothing to map it back to
+      if (leg.status !== "submitted" || leg.batch_id !== batchId) continue; // already resolved/recovered elsewhere
+
+      const run = getRun(leg.run_id, { db: ctx.db });
+      const runIsTerminal = !run || run.status === "succeeded" || run.status === "failed" || run.status === "abandoned";
+
+      if (runIsTerminal) {
+        let markedFailed = true;
+        try {
+          markLegFailed(
+            leg.id,
+            {
+              errorMessage: `Pythia reported this leg expired-undelivered (batch ${batchId}) after its run already reached a terminal state`,
+            },
+            { db: ctx.db },
+          );
+        } catch (err) {
+          if (!(err instanceof LegNotSubmittedError)) throw err;
+          // Lost a race against something else between the lookup above and
+          // this write — treat exactly like every other lost race in this
+          // file: a safe no-op, never an unhandled throw. Crucially, this
+          // must NOT count as "recovered" below, matching
+          // `recoverExpiredBatchLeg`'s own return-value gating on the other
+          // branch — a lost race means nothing actually happened to this
+          // leg, so neither the counter nor the audit trail may claim it did
+          // (the exact "audit event mislabeling" class of bug a prior topic
+          // in this project was review-flagged for).
+          markedFailed = false;
+        }
+        if (markedFailed) {
+          failed += 1;
+          await ctx.onAudit({
+            action: "codex_cronoton_run_leg.pythia_expired_on_terminal_run",
+            result: "failure",
+            targetKind: "codex_cronoton_run_leg",
+            targetId: leg.id,
+            detail: {
+              runId: leg.run_id,
+              stepIndex: leg.step_index,
+              legIndex: leg.leg_index,
+              batchId,
+              referenceTag: entry.referenceTag,
+            },
+          });
+        }
+      } else if (recoverExpiredBatchLeg(leg.id, batchId, { db: ctx.db })) {
+        recovered += 1;
+        await ctx.onAudit({
+          action: "codex_cronoton_run_leg.pythia_expired_recovered",
+          result: "success",
+          targetKind: "codex_cronoton_run_leg",
+          targetId: leg.id,
+          detail: {
+            runId: leg.run_id,
+            stepIndex: leg.step_index,
+            legIndex: leg.leg_index,
+            batchId,
+            referenceTag: entry.referenceTag,
+          },
+        });
+      }
+      // `recoverExpiredBatchLeg` returning `false` means something else
+      // (a concurrent sweep call, or the ordinary chain-poll path) already
+      // resolved this exact leg between the fencing check above and this
+      // write — already handled by someone/something else this same
+      // instant, nothing further to do.
+    }
+  }
+
+  return { recovered, failed };
 }

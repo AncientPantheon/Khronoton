@@ -14,6 +14,7 @@ export default defineConfig({
     "hooks/index": "src/hooks/index.ts",
     "ui/index": "src/ui/index.ts",
     "blockchain/stoachain": "src/blockchain/stoachain.ts",
+    "blockchain/pythia": "src/blockchain/pythia.ts",
   },
   format: ["esm"],
   dts: true,

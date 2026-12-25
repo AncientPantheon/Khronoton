@@ -541,13 +541,35 @@ type SubmitOutcome =
   | { ok: true; chainId: string; requestKey: string; networkId?: string }
   | { ok: false; chainId: string; error: string; rawResult?: unknown; gasUsed?: number };
 
-async function submitTransaction(
+/**
+ * The build-through-sign outcome shared by `submitTransaction` and
+ * {@link buildAndSignForDelivery}: build (ceiling-limited if `autoGasLimit`),
+ * the `preflightRead`-availability throw-check, the preflight/refuse-
+ * unmineable checks, the AUTO-gas rebuild+resign, and request-key derivation
+ * (REQ-23) — everything `submitTransaction` used to do before it called
+ * `client.submit`. The failure variant is the SAME shape as `SubmitOutcome`'s
+ * own `{ ok: false, ... }` variant (reused, not re-invented) so
+ * `submitTransaction`'s early-return-on-failure stays a straight pass-through.
+ */
+type BuildAndSignOutcome =
+  | { ok: true; chainId: string; signed: unknown; derivedRequestKey: string | null; networkId?: string }
+  | { ok: false; chainId: string; error: string; rawResult?: unknown; gasUsed?: number };
+
+/**
+ * Build, preflight/AUTO-gas-calibrate, and sign a codex transaction — stops
+ * BEFORE any `client.submit` call. Split out of `submitTransaction` (see its
+ * own doc comment) so `buildAndSignForDelivery` can reuse every build/sign
+ * invariant (F-001 preflight gate, refuse-unmineable, AUTO-gas calibrate,
+ * REQ-23 request-key derivation) without inheriting `submitTransaction`'s own
+ * `client.submit`+504-recovery step, which Pythia-routed delivery never calls.
+ */
+async function buildAndSignTransaction(
   ctx: ExecutorCtx,
   definition: CodexTxDefinition,
   signers: CodexTxDefinition["signers"],
   client: ChainClient,
   ceiling: number,
-): Promise<SubmitOutcome> {
+): Promise<BuildAndSignOutcome> {
   const { runtime, resolver } = ctx;
   const { chainId, autoGasLimit } = definition.config;
 
@@ -643,6 +665,21 @@ async function submitTransaction(
     /* cmd not JSON-parseable — leave networkId undefined */
   }
 
+  return { ok: true, chainId, signed, derivedRequestKey, networkId: derivedNetworkId };
+}
+
+async function submitTransaction(
+  ctx: ExecutorCtx,
+  definition: CodexTxDefinition,
+  signers: CodexTxDefinition["signers"],
+  client: ChainClient,
+  ceiling: number,
+): Promise<SubmitOutcome> {
+  const built = await buildAndSignTransaction(ctx, definition, signers, client, ceiling);
+  if (!built.ok) return built;
+  const { signed, derivedRequestKey, chainId, networkId } = built;
+  const derivedNetworkId = networkId;
+
   let submitResult: { requestKey: string };
   try {
     submitResult = await client.submit(signed);
@@ -667,6 +704,104 @@ async function submitTransaction(
     requestKey: submitResult.requestKey,
     networkId: derivedNetworkId,
   };
+}
+
+/**
+ * The successful outcome of {@link buildAndSignForDelivery}: a signed command
+ * and its locally-derived request key, plus the resolved {@link ChainClient}
+ * itself — `ChainClient` is already a public type, so handing one back is not
+ * a new internals leak, and it's what lets a Pythia-routed caller read
+ * `client.broadcast`/`client.openBatch` directly off the SAME client this
+ * build/sign pass already resolved, instead of resolving (and paying for) a
+ * second one.
+ */
+export interface BuildAndSignResult {
+  ok: true;
+  chainId: string;
+  signed: unknown;
+  requestKey: string | null;
+  networkId?: string;
+  client: ChainClient;
+}
+
+/** The failure shape {@link buildAndSignForDelivery} returns — the SAME shape
+ * `submit` mode's own `{ ok: false, ... }` failure already uses (never a
+ * throw, per F-002). */
+export type BuildAndSignFailure = {
+  ok: false;
+  chainId: string;
+  error: string;
+  rawResult?: unknown;
+  gasUsed?: number;
+};
+
+/**
+ * Build, preflight/AUTO-gas-calibrate, and sign a codex transaction WITHOUT
+ * submitting it — mirrors `runSubmit`'s own setup (signer derivation, client
+ * creation, ceiling resolution) but stops where `buildAndSignTransaction`
+ * stops, handing the caller the signed command, its locally-derived request
+ * key (REQ-23), and the resolved client itself. Pythia's `broadcast`/
+ * `appendToBatch` need an already-signed command handed to them directly,
+ * never routed through `client.submit`.
+ *
+ * Never throws — wrapped exactly like `executeCodexTransaction`'s own
+ * `"submit"` branch, including a zero-signers build-contract violation
+ * (which `simulate` mode throws on, but `submit`/this function never do,
+ * matching F-002's "never throws" contract rather than `simulate`'s
+ * surface-build-errors one).
+ */
+export async function buildAndSignForDelivery(
+  definition: CodexTxDefinition,
+  ctx: ExecutorCtx,
+): Promise<BuildAndSignResult | BuildAndSignFailure> {
+  const { runtime } = ctx;
+  const { chainId } = definition.config;
+  try {
+    const signers = effectiveSigners(definition, runtime.namespace);
+    if (signers.length === 0) {
+      return {
+        ok: false,
+        chainId,
+        error: "At least one signer is required to build a codex transaction.",
+      };
+    }
+
+    const client = runtime.createClient(runtime.getPactUrl(chainId));
+    const ceiling = await resolveCeiling(ctx.config?.autoGasCeiling, client, chainId);
+
+    const result = await buildAndSignTransaction(ctx, definition, signers, client, ceiling);
+    if (!result.ok) return result;
+
+    return {
+      ok: true,
+      chainId,
+      signed: result.signed,
+      requestKey: result.derivedRequestKey,
+      networkId: result.networkId,
+      client,
+    };
+  } catch (e) {
+    const error = describeThrown(e, "submit");
+    return { ok: false, chainId: definition.config.chainId, error };
+  }
+}
+
+/**
+ * Whether the chain's resolved {@link ChainClient} supports Pythia's batch
+ * delivery surface — both `openBatch` and `broadcast` must exist; a client
+ * missing either is not treated as Pythia-capable for routing purposes (a
+ * client offering only `broadcast`, or only `openBatch`, can't actually
+ * complete either the small-batch or the large-batch path). Never throws:
+ * client creation itself can't throw (per `createClient`'s contract
+ * elsewhere in this codebase), and no network call is made here.
+ */
+export async function hasPythiaBatchCapability(
+  ctx: ExecutorCtx,
+  chainId: string,
+): Promise<boolean> {
+  const { runtime } = ctx;
+  const client = runtime.createClient(runtime.getPactUrl(chainId));
+  return typeof client.openBatch === "function" && typeof client.broadcast === "function";
 }
 
 async function runFire(

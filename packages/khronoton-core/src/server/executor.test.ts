@@ -12,7 +12,13 @@
  */
 import { describe, it, expect, beforeEach, vi } from "vitest";
 
-import { executeCodexTransaction, dirtyReadPlan, __clearCeilingCacheForTests } from "./executor.js";
+import {
+  executeCodexTransaction,
+  dirtyReadPlan,
+  buildAndSignForDelivery,
+  hasPythiaBatchCapability,
+  __clearCeilingCacheForTests,
+} from "./executor.js";
 import type { ExecutorCtx } from "./executor.js";
 import type { ChainRuntime, ChainClient, KeyResolver } from "./seams.js";
 import { AUTO_GAS_CEILING, PLAN_READ_GAS_CEILING } from "./seams.js";
@@ -1447,3 +1453,130 @@ describe(
     });
   },
 );
+
+// ── pythia-batch-routing: build-and-sign-for-delivery + capability probe ───
+// `buildAndSignForDelivery` mirrors `runSubmit`'s own setup (signer
+// derivation, client creation, ceiling resolution) but stops at the signed
+// command instead of calling `client.submit` — Pythia's `broadcast`/
+// `appendToBatch` need the already-signed command handed to them directly.
+// `hasPythiaBatchCapability` lets a caller ask whether a chain's resolved
+// client supports Pythia's batch surface before deciding how to route a
+// step's fan-out, without ever constructing a client itself.
+describe("buildAndSignForDelivery", () => {
+  it("AUTO-gas definition → { ok: true, signed, requestKey (a string, not null), client }, client.submit is never called", async () => {
+    universalSignTransaction.mockResolvedValue({
+      cmd: JSON.stringify({ networkId: "stoa" }),
+      hash: "DERIVED-RK-AUTO",
+      sigs: [{ sig: "x" }],
+    });
+    const def = baseDef({
+      config: { chainId: "0", gasPrice: 10000, gasLimit: 1500, autoGasLimit: true, ttl: 28800 },
+    });
+
+    const res = await buildAndSignForDelivery(def, ctx);
+
+    expect(res.ok).toBe(true);
+    expect(res.ok && res.requestKey).toBe("DERIVED-RK-AUTO");
+    expect(res.ok && typeof res.requestKey).toBe("string");
+    expect(res.ok && res.signed).toBeDefined();
+    expect(res.ok && res.client).toBeDefined();
+    expect(submit).not.toHaveBeenCalled();
+  });
+
+  it("MANUAL-gas definition → { ok: true, signed, requestKey (a string, not null), client }, client.submit is never called", async () => {
+    universalSignTransaction.mockResolvedValue({
+      cmd: JSON.stringify({ networkId: "stoa" }),
+      hash: "DERIVED-RK-MANUAL",
+      sigs: [{ sig: "x" }],
+    });
+    const def = baseDef(); // autoGasLimit: false by default
+
+    const res = await buildAndSignForDelivery(def, ctx);
+
+    expect(res.ok).toBe(true);
+    expect(res.ok && res.requestKey).toBe("DERIVED-RK-MANUAL");
+    expect(res.ok && typeof res.requestKey).toBe("string");
+    expect(res.ok && res.signed).toBeDefined();
+    expect(res.ok && res.client).toBeDefined();
+    expect(submit).not.toHaveBeenCalled();
+  });
+
+  it("a preflightRead failure → { ok: false, error }, without throwing", async () => {
+    preflightRead.mockResolvedValue({
+      result: { status: "failure", error: { message: "preflight rejected" } },
+    });
+    const def = baseDef({
+      config: { chainId: "0", gasPrice: 10000, gasLimit: 1500, autoGasLimit: true, ttl: 28800 },
+    });
+
+    const res = await buildAndSignForDelivery(def, ctx);
+
+    expect(res.ok).toBe(false);
+    expect(!res.ok && res.error).toMatch(/preflight rejected/);
+    expect(submit).not.toHaveBeenCalled();
+  });
+
+  it("zero resolvable signers → { ok: false, error: 'At least one signer is required...' }, without throwing (matches submit mode's never-throws contract, NOT simulate mode's throw-on-this-condition one)", async () => {
+    const def = baseDef({ signers: [], gasPayer: { type: "codex" } });
+
+    const res = await buildAndSignForDelivery(def, ctx);
+
+    expect(res.ok).toBe(false);
+    expect(!res.ok && res.error).toMatch(
+      /At least one signer is required to build a codex transaction\./,
+    );
+  });
+});
+
+describe("hasPythiaBatchCapability", () => {
+  it("returns true when the resolved client exposes BOTH openBatch and broadcast", async () => {
+    createClient.mockReturnValueOnce({
+      dirtyRead,
+      submit,
+      listen,
+      preflightRead,
+      openBatch: vi.fn(),
+      broadcast: vi.fn(),
+    } as unknown as ReturnType<typeof createClient>);
+
+    const result = await hasPythiaBatchCapability(ctx, "0");
+
+    expect(result).toBe(true);
+  });
+
+  it("returns false when the resolved client exposes NEITHER openBatch nor broadcast", async () => {
+    createClient.mockReturnValueOnce({ dirtyRead, submit, listen, preflightRead });
+
+    const result = await hasPythiaBatchCapability(ctx, "0");
+
+    expect(result).toBe(false);
+  });
+
+  it("returns false when the resolved client exposes only openBatch (partial capability doesn't count)", async () => {
+    createClient.mockReturnValueOnce({
+      dirtyRead,
+      submit,
+      listen,
+      preflightRead,
+      openBatch: vi.fn(),
+    } as unknown as ReturnType<typeof createClient>);
+
+    const result = await hasPythiaBatchCapability(ctx, "0");
+
+    expect(result).toBe(false);
+  });
+
+  it("returns false when the resolved client exposes only broadcast (partial capability doesn't count)", async () => {
+    createClient.mockReturnValueOnce({
+      dirtyRead,
+      submit,
+      listen,
+      preflightRead,
+      broadcast: vi.fn(),
+    } as unknown as ReturnType<typeof createClient>);
+
+    const result = await hasPythiaBatchCapability(ctx, "0");
+
+    expect(result).toBe(false);
+  });
+});

@@ -137,8 +137,127 @@ export interface ChainClient {
    * `?` in its signature.
    */
   pollRequestKeys?(keys: string[], chainId: string): Promise<Record<string, ListenResult>>;
+  /**
+   * Submit many commands to Pythia in one call — `POST /stoachain/broadcast`.
+   * Optional: a `ChainClient` that omits this has no fan-out fast path and a
+   * caller falls back to one `submit` per command. UNLIKE `getBlockGasLimit`/
+   * `pollRequestKeys` above (which DO degrade silently to a fallback value —
+   * `preflightRead` above does NOT silently degrade either, its absence is a
+   * hard throw at the executor, so it is not a counterexample here), this
+   * does NOT degrade silently on failure — broadcast/batch ARE the delivery
+   * mechanism, not an optimization over a correct fallback, so a real
+   * implementation (e.g. a future Pythia adapter) MUST throw on any non-2xx
+   * response or network failure rather than swallow it.
+   *
+   * Returns {@link PythiaBroadcastResult} — the call itself can succeed (200)
+   * while individual cmds were NOT delivered: `requestKeys[i] === null` means
+   * that cmd's shard failed on every target that got it, and an index in
+   * `excludedByGas` means it was never offered to ANY target at all (its
+   * declared gas limit exceeded every reachable target's). A caller MUST
+   * treat both as "not delivered, needs retry/rebuild" — never as "pending" —
+   * rather than assuming every cmd in a 200 response landed.
+   */
+  broadcast?(
+    cmds: unknown[],
+    referenceTags?: Array<string | null | undefined>,
+  ): Promise<PythiaBroadcastResult>;
+  /**
+   * Open a new Pythia batch — `POST /stoachain/batch`. Returns the
+   * server-assigned `batchId` (and the `chainId` it was opened against) that
+   * every subsequent `appendToBatch`/`finalizeBatch`/`getBatchStatus` call for
+   * this batch must reuse. Same no-silent-degradation rule as `broadcast`:
+   * throws on any non-2xx response or network failure.
+   */
+  openBatch?(chainId?: string): Promise<{ batchId: string; chainId: string }>;
+  /**
+   * Append more commands to an already-open batch — `POST
+   * /stoachain/batch/<id>/append`. A real implementation owns any chunking
+   * required to stay under Pythia's per-request size limit; the caller just
+   * supplies the full `cmds`/`referenceTags` pair for this append. Same
+   * no-silent-degradation rule as `broadcast`: throws on any non-2xx response
+   * or network failure, including a failure partway through an internally
+   * chunked append.
+   */
+  appendToBatch?(
+    batchId: string,
+    cmds: unknown[],
+    referenceTags?: Array<string | null | undefined>,
+  ): Promise<void>;
+  /**
+   * Close a batch to further appends and tell Pythia how many commands to
+   * expect in total — `POST /stoachain/batch/<id>/finalize`. Returns the
+   * finalized `total`. Same no-silent-degradation rule as `broadcast`: throws
+   * on any non-2xx response or network failure.
+   */
+  finalizeBatch?(batchId: string, totalExpected: number): Promise<{ total: number }>;
+  /**
+   * Read a batch's current delivery status — `GET /stoachain/batch/<id>`.
+   * Returns the full {@link PythiaBatchStatus} Pythia reports, including which
+   * commands it could not deliver before expiring. Same no-silent-degradation
+   * rule as `broadcast`: throws on any non-2xx response or network failure —
+   * a caller polling batch status needs to know a poll itself failed, not see
+   * a stale/zeroed status that looks like "still in progress".
+   */
+  getBatchStatus?(batchId: string): Promise<PythiaBatchStatus>;
   submit(tx: unknown): Promise<{ requestKey: string }>;
   listen(desc: unknown): Promise<ListenResult>;
+}
+
+/**
+ * The delivery status of a Pythia batch, as reported by `GET
+ * /stoachain/batch/<id>` — mirrors the handoff's own documented shape
+ * exactly. `expiredUndelivered` lists, by original index into the batch,
+ * every command Pythia gave up delivering before it expired; `referenceTag`
+ * is present only for an entry that was tagged on `broadcast`/`appendToBatch`.
+ */
+export interface PythiaBatchStatus {
+  batchId: string;
+  chainId: string;
+  total: number;
+  finalized: boolean;
+  queued: number;
+  placed: number;
+  mined: number;
+  expiredUndelivered: Array<{ index: number; referenceTag?: string }>;
+}
+
+/**
+ * The result of one `POST /stoachain/broadcast` call — mirrors Pythia's own
+ * documented response shape exactly (per `docs/work/pythia-batch-routing/
+ * design.md`'s verification-spec addendum). Unlike the batch lifecycle
+ * (which never returns per-cmd keys at all), broadcast is SYNCHRONOUS and
+ * tells the caller immediately which of the cmds it sent actually reached a
+ * target — but a 200 response does NOT mean every cmd was delivered.
+ */
+export interface PythiaBroadcastResult {
+  chainId: number;
+  /**
+   * Index-aligned to the `cmds` array the caller sent. `null` at an index
+   * means that cmd's shard failed on every target it reached — NOT
+   * delivered, never "pending". A non-null entry is the real on-chain
+   * request key (verified by Pythia against the node's own response, per
+   * its own "never trust an unverified accept count" contract).
+   */
+  requestKeys: Array<string | null>;
+  /**
+   * Indexes into the `cmds` array that were never offered to ANY target at
+   * all, because their declared `meta.gasLimit` exceeded every reachable
+   * target's own gas limit. Disjoint from a `null` in `requestKeys` at the
+   * same index (an excluded cmd's `requestKeys` entry is also `null`, for
+   * the same underlying reason: it never reached a node).
+   */
+  excludedByGas: number[];
+  /** Per-target shard accounting; present only for diagnostics/audit — no
+   *  caller needs to parse this to decide what to retry (use `requestKeys`/
+   *  `excludedByGas` instead). */
+  perSource: Array<{
+    sourceId: string;
+    url: string;
+    pool: string;
+    shardSize: number;
+    accepted: number;
+    failure?: string;
+  }>;
 }
 
 /**
@@ -310,6 +429,8 @@ export interface Config {
   claimLeaseMs?: number;
   /** See {@link DEFAULT_SUBMIT_CONCURRENCY}. */
   submitConcurrency?: number;
+  /** See {@link PYTHIA_BROADCAST_MAX_LEGS}. */
+  pythiaBroadcastMaxLegs?: number;
 }
 
 /** Default tick cadence (30s) — {@link Config.tickIntervalMs}. */
@@ -407,3 +528,18 @@ export const CLAIM_LEASE_MS = 60_000;
  * hangs or throws on an omitted/zero/negative override.
  */
 export const DEFAULT_SUBMIT_CONCURRENCY = 20;
+
+/**
+ * Default threshold deciding `client.broadcast` vs. the `openBatch`/
+ * `appendToBatch`/`finalizeBatch` lifecycle for a Pythia-capable fan-out
+ * step — {@link Config.pythiaBroadcastMaxLegs}. Pythia's own verification
+ * spec (docs/work/pythia-batch-routing/design.md's addendum, §B) states this
+ * as "~50": broadcast pushes every cmd into the fleet SYNCHRONOUSLY in one
+ * call, which only works while fleet headroom exists right now, while batch
+ * drip-feeds as nodes mine, which is the only shape that works once a
+ * submission is too large to push all at once. Applied against the SURVIVOR
+ * count (legs that actually built/signed successfully), not the original
+ * pre-filter batch size — routing should reflect what's actually being
+ * delivered, not a count that may include legs excluded before delivery.
+ */
+export const PYTHIA_BROADCAST_MAX_LEGS = 50;

@@ -92,6 +92,18 @@ export interface CodexCronotonRunLegRow {
    * can retry. `null` whenever no submit is currently in flight for this
    * leg (the common case). */
   claimed_at: string | null;
+  /** Set by {@link setLegBatchId} once this leg has been appended to an
+   * open Pythia batch (docs/work/pythia-batch-store-model/design.md).
+   * `null` for every leg that never goes through the batch path (the
+   * common case). */
+  batch_id: string | null;
+  /** The string tag sent to Pythia for this leg, written once at
+   * leg-creation time by {@link insertRunLeg} (docs/work/
+   * pythia-batch-store-model/design.md) so topic 3's routing logic can map
+   * an `expiredUndelivered` batch-status entry back to the exact leg that
+   * needs rebuilding. `null` for every leg that never goes through the
+   * batch path (the common case). */
+  reference_tag: string | null;
 }
 
 
@@ -194,6 +206,43 @@ export function listRunLegs(runId: string, dep: DbDep): CodexCronotonRunLegRow[]
 }
 
 /**
+ * Every leg sharing one Pythia `batch_id` (docs/work/
+ * pythia-batch-store-model/design.md), ordered by (step_index, leg_index)
+ * ascending — same ordering as {@link listRunLegs}. Backs topic 4's
+ * recovery path, which needs every leg of a given batch to cross-reference
+ * against that batch's own status read. An unknown/unused `batchId` returns
+ * `[]`, never throws.
+ */
+export function listRunLegsByBatchId(batchId: string, dep: DbDep): CodexCronotonRunLegRow[] {
+  return dep.db
+    .prepare(
+      `SELECT * FROM codex_cronoton_run_legs
+        WHERE batch_id = ?
+        ORDER BY step_index ASC, leg_index ASC`,
+    )
+    .all(batchId) as CodexCronotonRunLegRow[];
+}
+
+/**
+ * The one leg row carrying a given `reference_tag` (docs/work/
+ * pythia-batch-store-model/design.md), or `null` if none does. Backs topic
+ * 4's recovery path: a recovered `expiredUndelivered` entry from a batch-
+ * status response is matched back to its leg by the tag string itself,
+ * never a batch-local array index. No `UNIQUE` index backs `reference_tag`
+ * (see design doc) — the tag's own construction formula is already
+ * naturally unique per leg, so at most one row is ever expected to match.
+ */
+export function getRunLegByReferenceTag(
+  referenceTag: string,
+  dep: DbDep,
+): CodexCronotonRunLegRow | null {
+  const row = dep.db
+    .prepare(`SELECT * FROM codex_cronoton_run_legs WHERE reference_tag = ?`)
+    .get(referenceTag) as CodexCronotonRunLegRow | undefined;
+  return row ?? null;
+}
+
+/**
  * Every `submitted` leg that carries a request key, across ALL runs,
  * REGARDLESS of that run's own status — including a TERMINAL one. Backs
  * the reconciliation sweep (`runs-driver.ts`'s `reconcileStrandedLegs`):
@@ -225,6 +274,14 @@ export function listStrandedSubmittedLegs(dep: DbDep): CodexCronotonRunLegRow[] 
  * slot insert throws a UNIQUE-constraint `SqliteError`, caught here and
  * re-thrown as the typed {@link RunLegAlreadyExistsError} — never a raw
  * driver error escaping the store layer.
+ *
+ * `input.referenceTag`, when given, is written into `reference_tag` at this
+ * creation moment rather than later at submit time (docs/work/
+ * pythia-batch-store-model/design.md) — the tag's own construction formula
+ * only needs data already known the moment the leg row is first planned.
+ * Omitted by every call site that predates this field (every existing
+ * caller), leaving the column out of the INSERT entirely so it defaults to
+ * `NULL`, byte-identical to today.
  */
 export function insertRunLeg(
   input: {
@@ -233,24 +290,43 @@ export function insertRunLeg(
     legIndex: number;
     definitionJson: string;
     attempt?: number;
+    referenceTag?: string;
   },
   dep: DbDep,
 ): string {
   const id = randomUUID();
   try {
-    dep.db
-      .prepare(
-        `INSERT INTO codex_cronoton_run_legs (id, run_id, step_index, leg_index, definition_json, attempt)
-         VALUES (?, ?, ?, ?, ?, ?)`,
-      )
-      .run(
-        id,
-        input.runId,
-        input.stepIndex,
-        input.legIndex,
-        input.definitionJson,
-        input.attempt ?? 0,
-      );
+    if (input.referenceTag !== undefined) {
+      dep.db
+        .prepare(
+          `INSERT INTO codex_cronoton_run_legs
+             (id, run_id, step_index, leg_index, definition_json, attempt, reference_tag)
+           VALUES (?, ?, ?, ?, ?, ?, ?)`,
+        )
+        .run(
+          id,
+          input.runId,
+          input.stepIndex,
+          input.legIndex,
+          input.definitionJson,
+          input.attempt ?? 0,
+          input.referenceTag,
+        );
+    } else {
+      dep.db
+        .prepare(
+          `INSERT INTO codex_cronoton_run_legs (id, run_id, step_index, leg_index, definition_json, attempt)
+           VALUES (?, ?, ?, ?, ?, ?)`,
+        )
+        .run(
+          id,
+          input.runId,
+          input.stepIndex,
+          input.legIndex,
+          input.definitionJson,
+          input.attempt ?? 0,
+        );
+    }
   } catch (error) {
     if (isUniqueConstraintError(error)) {
       throw new RunLegAlreadyExistsError(input.runId, input.stepIndex, input.legIndex);
@@ -352,6 +428,83 @@ export function releaseLegClaim(legId: string, claimedAt: string, dep: DbDep): v
   dep.db
     .prepare(`UPDATE codex_cronoton_run_legs SET claimed_at = NULL WHERE id = ? AND claimed_at = ?`)
     .run(legId, claimedAt);
+}
+
+/**
+ * Set a leg's `batch_id` unconditionally, once it has actually been
+ * appended to an open Pythia batch (docs/work/pythia-batch-store-model/
+ * design.md) — a later, separate moment from leg creation. Deliberately
+ * NOT gated by any status transition the way {@link markLegSubmitted} gates
+ * on `status = 'pending'`: `batch_id` is purely descriptive metadata for a
+ * later poll/recovery read, never a correctness-bearing field anything else
+ * contends on, so a plain setter is enough — no fencing token, no status
+ * guard. A second call with a different `batchId` on the same leg
+ * overwrites the first value.
+ */
+export function setLegBatchId(legId: string, batchId: string, dep: DbDep): void {
+  dep.db
+    .prepare(`UPDATE codex_cronoton_run_legs SET batch_id = ? WHERE id = ?`)
+    .run(batchId, legId);
+}
+
+/**
+ * {@link markLegSubmitted}'s inverse (docs/work/pythia-batch-recovery/
+ * design.md) — resets a `submitted` leg whose Pythia-custodied batch
+ * delivery genuinely expired back to `pending`, clearing `request_key`/
+ * `chain_id`/`submitted_at`/`batch_id` so a later pass re-claims it and
+ * builds + signs a brand-new transaction. The old signed command can never
+ * be resent as-is: its `creationTime`/`ttl` are baked into the signed
+ * payload, so recovery is always "rebuild and re-sign," never "resend" —
+ * this function only ever clears the fields that make the leg claimable and
+ * re-submittable again, never anything else.
+ *
+ * `reference_tag` is deliberately left UNCHANGED. Pythia treats tags as
+ * opaque with no documented uniqueness requirement, so reusing the same tag
+ * string against a later, different `batchId` is harmless; see design.md's
+ * rationale.
+ *
+ * REVIEW-FOUND FIX: also clears `claimed_at`, which the original version of
+ * this function left untouched. Every real `submitted` leg was claimed via
+ * {@link claimLegForSubmit} before `markLegSubmitted` ever ran, and
+ * `markLegSubmitted` deliberately never clears `claimed_at` itself (its own
+ * doc comment: once `status` leaves `'pending'`, `claimed_at` is "irrelevant
+ * for this leg forever" — true only as long as nothing ever moves `status`
+ * BACK to `'pending'`, which is exactly what this function does). Without
+ * this clear, a recovered leg would be `pending` with a stale non-null
+ * `claimed_at` — failing {@link claimLegForSubmit}'s own `WHERE status =
+ * 'pending' AND claimed_at IS NULL` guard, so it could not actually be
+ * re-claimed until the UNRELATED `releaseExpiredLegClaims` lease sweep
+ * happened to clear that stale claim on its own schedule. The design's own
+ * promise — "the NEXT `driveRunOnce` pass naturally re-claims this
+ * now-`pending` leg" — depends on this clear to actually be true
+ * unconditionally, not merely true once a configurable lease window (whose
+ * sizing this function has no relationship to at all) has separately
+ * elapsed.
+ *
+ * The conditional `WHERE status = 'submitted' AND batch_id = ?` is a
+ * fencing check in the same spirit as {@link releaseLegClaim}'s own
+ * claimed-at token: both `status` and `batch_id` must still match the
+ * caller's own view of the row at the moment of the write. This makes the
+ * call safely no-op (returns `false`, zero rows touched) rather than
+ * double-processing, for either of two legitimate races:
+ *   - the leg already resolved via the ordinary `handlePoll`/chain-poll path
+ *     (flipped to `confirmed` or `failed`) between Pythia reporting this
+ *     batch's `expiredUndelivered` entry and this call running, or
+ *   - the leg was already recovered by a previous, concurrent sweep call
+ *     (its `batch_id` has already moved on to `null`, or to some later
+ *     batch).
+ * Returns `true` only when this call actually performed the reset.
+ */
+export function recoverExpiredBatchLeg(legId: string, batchId: string, dep: DbDep): boolean {
+  const result = dep.db
+    .prepare(
+      `UPDATE codex_cronoton_run_legs
+          SET status = 'pending', request_key = NULL, chain_id = NULL,
+              submitted_at = NULL, batch_id = NULL, claimed_at = NULL
+        WHERE id = ? AND status = 'submitted' AND batch_id = ?`,
+    )
+    .run(legId, batchId);
+  return result.changes === 1;
 }
 
 /**

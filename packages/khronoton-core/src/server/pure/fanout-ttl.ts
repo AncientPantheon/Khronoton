@@ -56,6 +56,21 @@ export const CHAIN_GAS_PER_SECOND = 2_000_000 / 30;
  */
 export const EVICT_HEAVY_LEG_GAS = 85_000;
 
+/**
+ * Pythia's own documented worst-case filler cadence (per
+ * docs/work/pythia-batch-routing/design.md, §1/handoff §9): its filler
+ * drains custody at one HTTP request per transaction, SEQUENTIALLY, on a
+ * 15-second cycle. This is a property of Pythia's own delivery mechanism —
+ * not something appending in fewer/larger HTTP calls (batching our own
+ * requests TO Pythia) fixes, since Pythia still drains its custody one
+ * transaction at a time regardless of how many calls got them into custody.
+ * For legCount large enough (true for essentially any nonzero legCount at
+ * the existing gas-throughput model's scale), this is the REAL binding
+ * delivery-time constraint, not the chain-side mining-throughput estimate
+ * below.
+ */
+export const PYTHIA_DELIVERY_FLOOR_SECONDS_PER_LEG = 15;
+
 /** Chainweb's own protocol-level ttl ceiling (2 days), in seconds. */
 export const CHAINWEB_MAX_TTL_SECONDS = 2 * 24 * 60 * 60;
 
@@ -79,6 +94,12 @@ export interface EstimateFanoutTtlOptions {
    *  shrinks below, so a small fan-out (or a single-leg step) is
    *  byte-identical to before this function existed. */
   baseTtlSeconds: number;
+  /** Per-leg delivery-time floor (seconds); defaults to
+   *  {@link PYTHIA_DELIVERY_FLOOR_SECONDS_PER_LEG} — Pythia's own
+   *  documented worst-case sequential filler cadence, a property of its
+   *  delivery mechanism rather than the chain-side mining throughput the
+   *  gas-based estimate above models. */
+  secondsPerLegDeliveryFloor?: number;
 }
 
 /**
@@ -94,11 +115,16 @@ export function estimateFanoutTtlSeconds(options: EstimateFanoutTtlOptions): num
     gasPerSecond = CHAIN_GAS_PER_SECOND,
     safetyFactor = 2,
     baseTtlSeconds,
+    secondsPerLegDeliveryFloor = PYTHIA_DELIVERY_FLOOR_SECONDS_PER_LEG,
   } = options;
   if (legCount <= 0) return baseTtlSeconds;
 
   const estimatedMiningSeconds = (legCount * perLegGas) / gasPerSecond;
-  const withMargin = Math.ceil(estimatedMiningSeconds * safetyFactor);
+  const deliveryFloorSeconds = legCount * secondsPerLegDeliveryFloor;
+  const withMargin = Math.max(
+    Math.ceil(estimatedMiningSeconds * safetyFactor),
+    deliveryFloorSeconds,
+  );
   const floored = Math.max(baseTtlSeconds, withMargin);
   return Math.min(floored, CHAINWEB_MAX_TTL_SECONDS - TTL_SAFETY_MARGIN_SECONDS);
 }

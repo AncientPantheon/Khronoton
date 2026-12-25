@@ -52,6 +52,8 @@ export type {
   ChainClient,
   Statement,
   AuditEvent,
+  PythiaBatchStatus,
+  PythiaBroadcastResult,
 } from "./seams.js";
 
 // ── Seam defaults + tuning constants (T1.2) ──────────────────────────────────
@@ -71,6 +73,7 @@ export {
   DEFAULT_MAX_REPLAN_ATTEMPTS,
   CLAIM_LEASE_MS,
   DEFAULT_SUBMIT_CONCURRENCY,
+  PYTHIA_BROADCAST_MAX_LEGS,
 } from "./seams.js";
 
 // ── Pure helpers (T1.3 / T1.5) ───────────────────────────────────────────────

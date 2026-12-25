@@ -1450,6 +1450,8 @@ function leg(overrides: Partial<{
     confirmed_at: null,
     attempt: 0,
     claimed_at: null,
+    batch_id: null,
+    reference_tag: null,
   };
 }
 

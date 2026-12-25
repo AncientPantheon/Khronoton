@@ -27,17 +27,21 @@ import {
   claimLegForSubmit,
   createRun,
   getRun,
+  getRunLegByReferenceTag,
   insertRunLeg,
   listInFlightRuns,
   listRunLegs,
+  listRunLegsByBatchId,
   listRunsForCronoton,
   listStrandedSubmittedLegs,
   markLegConfirmed,
   markLegFailed,
   markLegSubmitted,
   markRunTerminal,
+  recoverExpiredBatchLeg,
   releaseExpiredLegClaims,
   releaseLegClaim,
+  setLegBatchId,
   touchRunDeadline,
 } from "./runs.js";
 import {
@@ -799,5 +803,169 @@ describe("insertRunLeg — generation-scoping attempt param (T1)", () => {
     // disambiguates the slot, matching design's "legIndex must keep
     // incrementing across generations" rationale.
     expect(listRunLegs(runId, { db })).toHaveLength(1);
+  });
+});
+
+describe("insertRunLeg — referenceTag (docs/work/pythia-batch-store-model/design.md)", () => {
+  it("persists a given referenceTag onto the inserted row's reference_tag column", () => {
+    const runId = createRun({ codexCronotonId: "cc-1", stepCount: 3 }, { db });
+
+    insertRunLeg(
+      { runId, stepIndex: 0, legIndex: 0, definitionJson: "{}", referenceTag: "RT-1" },
+      { db },
+    );
+
+    const [leg] = listRunLegs(runId, { db });
+    expect(leg.reference_tag).toBe("RT-1");
+  });
+
+  it("called with no referenceTag (the existing no-referenceTag call shape used everywhere else in this file) leaves reference_tag NULL", () => {
+    const runId = createRun({ codexCronotonId: "cc-1", stepCount: 3 }, { db });
+
+    insertRunLeg({ runId, stepIndex: 0, legIndex: 0, definitionJson: "{}" }, { db });
+
+    const [leg] = listRunLegs(runId, { db });
+    expect(leg.reference_tag).toBeNull();
+  });
+});
+
+describe("setLegBatchId — the unconditional descriptive-metadata setter (docs/work/pythia-batch-store-model/design.md)", () => {
+  it("sets batch_id on a leg, and a second call with a DIFFERENT batchId overwrites it (no status guard, no fencing)", () => {
+    const runId = createRun({ codexCronotonId: "cc-1", stepCount: 3 }, { db });
+    const legId = insertRunLeg({ runId, stepIndex: 0, legIndex: 0, definitionJson: "{}" }, { db });
+
+    setLegBatchId(legId, "batch-1", { db });
+    expect(listRunLegs(runId, { db })[0].batch_id).toBe("batch-1");
+
+    setLegBatchId(legId, "batch-2", { db });
+    expect(listRunLegs(runId, { db })[0].batch_id).toBe("batch-2");
+  });
+});
+
+describe("recoverExpiredBatchLeg — markLegSubmitted's inverse, resetting an expired-undelivered leg back to pending (docs/work/pythia-batch-recovery/design.md)", () => {
+  it("resets a submitted leg with a matching batch_id back to pending, clearing request_key/chain_id/submitted_at/batch_id while leaving reference_tag untouched", () => {
+    const runId = createRun({ codexCronotonId: "cc-1", stepCount: 3 }, { db });
+    const legId = insertRunLeg(
+      { runId, stepIndex: 0, legIndex: 0, definitionJson: "{}", referenceTag: "RT-KEEP" },
+      { db },
+    );
+    markLegSubmitted(legId, { requestKey: "abc", chainId: "0" }, { db });
+    setLegBatchId(legId, "batch-1", { db });
+
+    const result = recoverExpiredBatchLeg(legId, "batch-1", { db });
+
+    expect(result).toBe(true);
+    const [leg] = listRunLegs(runId, { db });
+    expect(leg.status).toBe("pending");
+    expect(leg.request_key).toBeNull();
+    expect(leg.chain_id).toBeNull();
+    expect(leg.submitted_at).toBeNull();
+    expect(leg.batch_id).toBeNull();
+    expect(leg.reference_tag).toBe("RT-KEEP");
+  });
+
+  it("returns false and leaves the row untouched when the leg's batch_id does not match the given batchId — the fencing proof", () => {
+    const runId = createRun({ codexCronotonId: "cc-1", stepCount: 3 }, { db });
+    const legId = insertRunLeg({ runId, stepIndex: 0, legIndex: 0, definitionJson: "{}" }, { db });
+    markLegSubmitted(legId, { requestKey: "abc", chainId: "0" }, { db });
+    setLegBatchId(legId, "batch-actual", { db });
+
+    const result = recoverExpiredBatchLeg(legId, "batch-different", { db });
+
+    expect(result).toBe(false);
+    const [leg] = listRunLegs(runId, { db });
+    expect(leg.status).toBe("submitted");
+    expect(leg.request_key).toBe("abc");
+    expect(leg.chain_id).toBe("0");
+    expect(leg.submitted_at).not.toBeNull();
+    expect(leg.batch_id).toBe("batch-actual");
+  });
+
+  it("returns false and leaves the row untouched for a still-pending leg (never submitted, no batch_id)", () => {
+    const runId = createRun({ codexCronotonId: "cc-1", stepCount: 3 }, { db });
+    const legId = insertRunLeg({ runId, stepIndex: 0, legIndex: 0, definitionJson: "{}" }, { db });
+
+    const result = recoverExpiredBatchLeg(legId, "batch-1", { db });
+
+    expect(result).toBe(false);
+    const [leg] = listRunLegs(runId, { db });
+    expect(leg.status).toBe("pending");
+    expect(leg.batch_id).toBeNull();
+  });
+
+  it("returns false and leaves the row untouched for an already-confirmed leg, even though markLegConfirmed never clears batch_id — an already-resolved leg can never be reverted back to pending", () => {
+    const runId = createRun({ codexCronotonId: "cc-1", stepCount: 3 }, { db });
+    const legId = insertRunLeg({ runId, stepIndex: 0, legIndex: 0, definitionJson: "{}" }, { db });
+    markLegSubmitted(legId, { requestKey: "abc", chainId: "0" }, { db });
+    setLegBatchId(legId, "batch-1", { db });
+    markLegConfirmed(legId, { db });
+
+    const result = recoverExpiredBatchLeg(legId, "batch-1", { db });
+
+    expect(result).toBe(false);
+    const [leg] = listRunLegs(runId, { db });
+    expect(leg.status).toBe("confirmed");
+    expect(leg.batch_id).toBe("batch-1");
+    expect(leg.request_key).toBe("abc");
+  });
+
+  it("clears claimed_at (not just status) so the recovered leg is IMMEDIATELY re-claimable — review-found regression: every real submitted leg carries a non-null claimed_at stamped by claimLegForSubmit before markLegSubmitted ever ran, and markLegSubmitted deliberately never clears it on the theory that 'status left pending' makes it irrelevant forever; recoverExpiredBatchLeg is the one function that moves status BACK to pending, so it must restore the claimLegForSubmit invariant (status='pending' AND claimed_at IS NULL) itself rather than silently depending on the unrelated releaseExpiredLegClaims lease sweep to do it later", () => {
+    const runId = createRun({ codexCronotonId: "cc-1", stepCount: 3 }, { db });
+    const legId = insertRunLeg({ runId, stepIndex: 0, legIndex: 0, definitionJson: "{}" }, { db });
+    const claimedAt = new Date().toISOString();
+    expect(claimLegForSubmit(legId, claimedAt, { db })).toBe(true);
+    markLegSubmitted(legId, { requestKey: "abc", chainId: "0", claimedAt }, { db });
+    setLegBatchId(legId, "batch-1", { db });
+
+    const result = recoverExpiredBatchLeg(legId, "batch-1", { db });
+
+    expect(result).toBe(true);
+    const [leg] = listRunLegs(runId, { db });
+    expect(leg.status).toBe("pending");
+    expect(leg.claimed_at).toBeNull();
+    // The real proof: claimLegForSubmit's own WHERE clause (status='pending'
+    // AND claimed_at IS NULL) must match this row right now, with no
+    // intervening releaseExpiredLegClaims call and no wait for any lease to
+    // elapse.
+    expect(claimLegForSubmit(legId, new Date().toISOString(), { db })).toBe(true);
+  });
+});
+
+describe("listRunLegsByBatchId — every leg sharing one batch_id (docs/work/pythia-batch-store-model/design.md)", () => {
+  it("returns exactly the legs sharing a batch_id, excluding a leg with a different batch_id", () => {
+    const runId = createRun({ codexCronotonId: "cc-1", stepCount: 3 }, { db });
+    const legA = insertRunLeg({ runId, stepIndex: 0, legIndex: 0, definitionJson: "{}" }, { db });
+    const legB = insertRunLeg({ runId, stepIndex: 1, legIndex: 0, definitionJson: "{}" }, { db });
+    const legC = insertRunLeg({ runId, stepIndex: 2, legIndex: 0, definitionJson: "{}" }, { db });
+    setLegBatchId(legA, "batch-shared", { db });
+    setLegBatchId(legB, "batch-shared", { db });
+    setLegBatchId(legC, "batch-other", { db });
+
+    const rows = listRunLegsByBatchId("batch-shared", { db });
+
+    expect(rows.map((r) => r.id)).toEqual([legA, legB]);
+  });
+
+  it("returns an empty array for a batchId nothing was ever set to", () => {
+    expect(listRunLegsByBatchId("batch-unused", { db })).toEqual([]);
+  });
+});
+
+describe("getRunLegByReferenceTag — the direct tag-to-leg lookup (docs/work/pythia-batch-store-model/design.md)", () => {
+  it("returns the exact leg row carrying a given reference_tag", () => {
+    const runId = createRun({ codexCronotonId: "cc-1", stepCount: 3 }, { db });
+    const legId = insertRunLeg(
+      { runId, stepIndex: 0, legIndex: 0, definitionJson: "{}", referenceTag: "RT-FIND-ME" },
+      { db },
+    );
+
+    const row = getRunLegByReferenceTag("RT-FIND-ME", { db });
+
+    expect(row).not.toBeNull();
+    expect(row!.id).toBe(legId);
+  });
+
+  it("returns null for a referenceTag that no leg carries", () => {
+    expect(getRunLegByReferenceTag("RT-DOES-NOT-EXIST", { db })).toBeNull();
   });
 });

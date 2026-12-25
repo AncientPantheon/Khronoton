@@ -31,6 +31,8 @@ import {
   advanceRunStep,
   bumpRunAttempt,
   releaseExpiredLegClaims,
+  releaseLegClaim,
+  setLegBatchId,
 } from "./store/runs.js";
 import { LegAlreadySubmittedError, RunAlreadyInFlightError, RunLegAlreadyExistsError } from "./store/errors.js";
 import { getYieldPool, upsertYield } from "./store/yields.js";
@@ -44,6 +46,7 @@ import {
   advanceInFlightRunsOnce,
   driveRunOnce,
   reconcileStrandedLegs,
+  reconcileExpiredBatchLegs,
   PlannerNotRegisteredError,
 } from "./runs-driver.js";
 import type { RunsDriverCtx } from "./runs-driver.js";
@@ -132,6 +135,23 @@ const dirtyRead = vi.fn();
 const submit = vi.fn();
 const listen = vi.fn();
 const pollRequestKeys = vi.fn();
+// Pythia batch-delivery surface (docs/work/pythia-batch-routing/design.md
+// §4) — module-level, like every other client method above, so individual
+// tests can attach (or deliberately omit) them from `currentClient` and
+// assert on call counts either way.
+const broadcast = vi.fn();
+const openBatch = vi.fn();
+const appendToBatch = vi.fn();
+const finalizeBatch = vi.fn();
+// Backs `reconcileExpiredBatchLegs`'s own tests below (docs/work/
+// pythia-batch-recovery/design.md) — module-level like every other client
+// method above, so individual tests can attach (or deliberately omit) it
+// from `currentClient` and assert on call counts/arguments either way.
+const getBatchStatus = vi.fn();
+/** A `ChainClient` exposing the full Pythia batch-delivery surface alongside the base methods — `hasPythiaBatchCapability` requires both `openBatch` and `broadcast`. */
+function makePythiaCapableClient(): ChainClient {
+  return { dirtyRead, submit, listen, broadcast, openBatch, appendToBatch, finalizeBatch };
+}
 let currentClient: ChainClient;
 const createClient = vi.fn((..._a: unknown[]) => currentClient);
 const universalSignTransaction = vi.fn();
@@ -205,6 +225,19 @@ beforeEach(() => {
   dirtyRead.mockResolvedValue({ result: { status: "success", data: "OK" }, gas: 100 });
   submit.mockResolvedValue({ requestKey: "RK-1" });
   listen.mockResolvedValue({ result: { status: "success" }, reqKey: "RK-1" });
+  // Default: every cmd is "delivered" with a distinct synthetic key, matching
+  // the real PythiaBroadcastResult shape (docs/work/pythia-batch-routing/
+  // design.md §4/addendum §B) — a test wanting a null/excludedByGas entry
+  // overrides this per-test rather than relying on the shared default.
+  broadcast.mockImplementation(async (cmds: unknown[]) => ({
+    chainId: 0,
+    requestKeys: cmds.map((_c, i) => `BROADCAST-RK-${i}`),
+    excludedByGas: [],
+    perSource: [],
+  }));
+  openBatch.mockResolvedValue({ batchId: "BATCH-1", chainId: "0" });
+  appendToBatch.mockResolvedValue(undefined);
+  finalizeBatch.mockResolvedValue({ total: 0 });
 });
 
 afterEach(() => {
@@ -506,6 +539,41 @@ describe("driveRunOnce — mode:'planner' routes through the real registry", () 
         config: configOverride,
       }),
     );
+  });
+});
+
+describe("driveRunOnce — reference tags (docs/work/pythia-batch-routing)", () => {
+  it("a registered planner's fan-out legs each get a reference_tag of cronoton-<cronotonId>-run-<runId>-tx-<legIndex>, so Pythia's expiredUndelivered batch-status entries can later be mapped back to the exact leg", async () => {
+    registerStepPlanner("rd-test-returns-n-reftag", async () => [
+      makePlannedLeg("(+ 1 1)"),
+      makePlannedLeg("(+ 2 2)"),
+      makePlannedLeg("(+ 3 3)"),
+    ]);
+    insertStep(
+      { codexCronotonId: "cc-1", stepIndex: 0, mode: "planner", plannerName: "rd-test-returns-n-reftag" },
+      { db },
+    );
+    const runId = createRun({ codexCronotonId: "cc-1", stepCount: 1 }, { db });
+
+    await driveRunOnce(runId, NOW, makeCtx());
+
+    const run = getRun(runId, { db })!;
+    const legs = listRunLegs(runId, { db }).sort((a, b) => a.leg_index - b.leg_index);
+    expect(legs).toHaveLength(3);
+    for (const leg of legs) {
+      expect(leg.reference_tag).toBe(`cronoton-${run.codex_cronoton_id}-run-${run.id}-tx-${leg.leg_index}`);
+    }
+  });
+
+  it("a mode:'single' step's one leg still has reference_tag === null (the fan-out-only tag format never applies to the single-leg path)", async () => {
+    insertSingleStep("cc-1", 0);
+    const runId = createRun({ codexCronotonId: "cc-1", stepCount: 1 }, { db });
+
+    await driveRunOnce(runId, NOW, makeCtx());
+
+    const legs = listRunLegs(runId, { db });
+    expect(legs).toHaveLength(1);
+    expect(legs[0].reference_tag).toBeNull();
   });
 });
 
@@ -2605,6 +2673,325 @@ describe(
 );
 
 describe(
+  "driveRunOnce — Pythia-capable batch routing (docs/work/pythia-batch-routing/design.md §4) — a collapsed submit-leg batch routes through client.broadcast/openBatch instead of per-leg submit, when the resolved client is capable and the batch has more than one leg",
+  () => {
+    /** Mirrors the bounded-concurrency describe's own `insertParallelStepWithLegs` helper (never consults the planner — legs already exist, driveRunOnce's outer loop goes straight to submit/poll/advance), extended with an optional per-leg `definitionJson` override so one leg in the batch can be made malformed. */
+    function insertParallelStepWithLegs(
+      plannerName: string,
+      count: number,
+      overrides: Record<number, { definitionJson?: string; referenceTag?: string }> = {},
+    ): string {
+      registerStepPlanner(plannerName, async () => ({ legs: [] }));
+      insertStep({ codexCronotonId: "cc-1", stepIndex: 0, mode: "planner", plannerName }, { db });
+      const runId = createRun({ codexCronotonId: "cc-1", stepCount: 1 }, { db });
+      for (let i = 0; i < count; i++) {
+        const override = overrides[i];
+        insertRunLeg(
+          {
+            runId,
+            stepIndex: 0,
+            legIndex: i,
+            definitionJson: override?.definitionJson ?? JSON.stringify(makePlannedLeg(`(leg-${i})`)),
+            referenceTag: override?.referenceTag,
+          },
+          { db },
+        );
+      }
+      return runId;
+    }
+
+    it("(a) a step with 1 pending leg never calls broadcast/openBatch even when the resolved client exposes them (capability check requires batch.length > 1)", async () => {
+      const runId = insertParallelStepWithLegs("rd-test-pythia-single-leg", 1);
+      currentClient = makePythiaCapableClient();
+
+      await driveRunOnce(runId, NOW, makeCtx());
+
+      expect(broadcast).not.toHaveBeenCalled();
+      expect(openBatch).not.toHaveBeenCalled();
+      expect(submit).toHaveBeenCalledTimes(1);
+      expect(listRunLegs(runId, { db })[0]?.status).toBe("submitted");
+    });
+
+    it("(b) a step with 5 pending legs and a Pythia-capable client calls broadcast exactly once with all 5 signed cmds/tags, never calls client.submit, and all 5 legs end up submitted with distinct request keys", async () => {
+      const K = 5;
+      const overrides = Object.fromEntries(
+        Array.from({ length: K }, (_, i) => [i, { referenceTag: `tag-${i}` }]),
+      );
+      const runId = insertParallelStepWithLegs("rd-test-pythia-broadcast", K, overrides);
+      currentClient = makePythiaCapableClient();
+      // Distinct derived request keys (REQ-23's hash-of-signed-cmd derivation)
+      // require a distinct `signed.hash` per leg — the file's own default
+      // fixture returns a FIXED hash for every call, which is fine for every
+      // OTHER test here (none of them assert distinctness), but this one
+      // specifically does.
+      let signCounter = 0;
+      universalSignTransaction.mockImplementation(async () => {
+        signCounter += 1;
+        return { cmd: "{}", hash: `SIGNED-HASH-${signCounter}`, sigs: [{ sig: "x" }] };
+      });
+
+      await driveRunOnce(runId, NOW, makeCtx());
+
+      expect(broadcast).toHaveBeenCalledTimes(1);
+      const [cmds, referenceTags] = broadcast.mock.calls[0] as [unknown[], Array<string | undefined>];
+      expect(cmds).toHaveLength(K);
+      expect(referenceTags).toEqual(["tag-0", "tag-1", "tag-2", "tag-3", "tag-4"]);
+      expect(submit).not.toHaveBeenCalled();
+
+      const legs = listRunLegs(runId, { db }).sort((a, b) => a.leg_index - b.leg_index);
+      expect(legs).toHaveLength(K);
+      expect(legs.every((l) => l.status === "submitted")).toBe(true);
+      expect(new Set(legs.map((l) => l.request_key)).size).toBe(K);
+    });
+
+    it("(c) a step with 60 pending legs and a Pythia-capable client calls openBatch once, appendToBatch once, and finalizeBatch once with totalExpected === 60, and all 60 legs end up submitted with batch_id equal to the mocked openBatch's returned id", async () => {
+      const K = 60;
+      const runId = insertParallelStepWithLegs("rd-test-pythia-batch-lifecycle", K);
+      currentClient = makePythiaCapableClient();
+      openBatch.mockResolvedValue({ batchId: "BATCH-60", chainId: "0" });
+
+      await driveRunOnce(runId, NOW, makeCtx());
+
+      expect(openBatch).toHaveBeenCalledTimes(1);
+      expect(openBatch).toHaveBeenCalledWith("0");
+      expect(appendToBatch).toHaveBeenCalledTimes(1);
+      expect(appendToBatch.mock.calls[0][0]).toBe("BATCH-60");
+      expect((appendToBatch.mock.calls[0][1] as unknown[]).length).toBe(K);
+      expect(finalizeBatch).toHaveBeenCalledTimes(1);
+      expect(finalizeBatch).toHaveBeenCalledWith("BATCH-60", K);
+      expect(broadcast).not.toHaveBeenCalled();
+      expect(submit).not.toHaveBeenCalled();
+
+      const legs = listRunLegs(runId, { db });
+      expect(legs).toHaveLength(K);
+      expect(legs.every((l) => l.status === "submitted")).toBe(true);
+      expect(legs.every((l) => l.batch_id === "BATCH-60")).toBe(true);
+    });
+
+    it("(d) a step with 5 pending legs where ONE leg's stored definition_json is malformed still delivers the other 4 via one broadcast call, and the broken leg stays pending", async () => {
+      const K = 5;
+      const runId = insertParallelStepWithLegs("rd-test-pythia-one-broken-leg", K, {
+        2: { definitionJson: "{not-valid-json" },
+      });
+      currentClient = makePythiaCapableClient();
+      const onAudit = vi.fn();
+
+      await driveRunOnce(runId, NOW, makeCtx({ onAudit }));
+
+      expect(broadcast).toHaveBeenCalledTimes(1);
+      const [cmds] = broadcast.mock.calls[0] as [unknown[]];
+      expect(cmds).toHaveLength(K - 1);
+
+      const legs = listRunLegs(runId, { db }).sort((a, b) => a.leg_index - b.leg_index);
+      expect(legs[2].status).toBe("pending");
+      expect(legs[2].claimed_at).toBeNull();
+      expect(legs.filter((l) => l.leg_index !== 2).every((l) => l.status === "submitted")).toBe(true);
+      expect(onAudit).toHaveBeenCalledWith(
+        expect.objectContaining({
+          action: "codex_cronoton_run_leg.submit_failed",
+          result: "failure",
+          targetKind: "codex_cronoton_run_leg",
+          targetId: legs[2].id,
+        }),
+      );
+    });
+
+    it("(e) a step with 5 pending legs whose mock broadcast rejects: all 5 legs stay pending with claimed_at cleared, broadcast was called exactly once, and none of them are submitted", async () => {
+      const K = 5;
+      const runId = insertParallelStepWithLegs("rd-test-pythia-broadcast-rejects", K);
+      currentClient = makePythiaCapableClient();
+      broadcast.mockRejectedValue(new Error("pythia broadcast failed"));
+
+      await driveRunOnce(runId, NOW, makeCtx());
+
+      expect(broadcast).toHaveBeenCalledTimes(1);
+      const legs = listRunLegs(runId, { db });
+      expect(legs).toHaveLength(K);
+      expect(legs.every((l) => l.status === "pending")).toBe(true);
+      expect(legs.every((l) => l.claimed_at === null)).toBe(true);
+    });
+
+    it("(f) a step with 5 pending legs and a client that does NOT expose openBatch/broadcast makes zero calls to any Pythia method, behaving exactly as today's per-leg submit path", async () => {
+      const K = 5;
+      const runId = insertParallelStepWithLegs("rd-test-pythia-incapable-client", K);
+      // Deliberately the PLAIN client (same as every pre-existing test in
+      // this file) — `broadcast`/`openBatch`/`appendToBatch`/`finalizeBatch`
+      // exist as module-level spies (shared with the capable-client tests
+      // above) but are never attached to `currentClient` here, so a call to
+      // any of them would show up on these same shared spies.
+      currentClient = { dirtyRead, submit, listen };
+
+      await driveRunOnce(runId, NOW, makeCtx());
+
+      expect(broadcast).not.toHaveBeenCalled();
+      expect(openBatch).not.toHaveBeenCalled();
+      expect(appendToBatch).not.toHaveBeenCalled();
+      expect(finalizeBatch).not.toHaveBeenCalled();
+      expect(submit).toHaveBeenCalledTimes(K);
+      expect(listRunLegs(runId, { db }).every((l) => l.status === "submitted")).toBe(true);
+    });
+
+    it("(g) a broadcast response with a null requestKey at one index releases that leg's claim and audits the exclusion — a successful HTTP call does not mean every cmd was delivered; driveRunOnce's own outer loop then self-heals it via a single-leg retry within the SAME call, never silently losing it", async () => {
+      const K = 5;
+      const runId = insertParallelStepWithLegs("rd-test-pythia-null-requestkey", K);
+      currentClient = makePythiaCapableClient();
+      broadcast.mockImplementation(async (cmds: unknown[]) => ({
+        chainId: 0,
+        requestKeys: cmds.map((_c, i) => (i === 2 ? null : `RK-${i}`)),
+        excludedByGas: [],
+        perSource: [],
+      }));
+      const onAudit = vi.fn();
+      const legsBefore = listRunLegs(runId, { db }).sort((a, b) => a.leg_index - b.leg_index);
+
+      await driveRunOnce(runId, NOW, makeCtx({ onAudit }));
+
+      // The exclusion itself: proven directly via the audit event, which
+      // fires at the moment this leg's claim is released — independent of
+      // whatever happens to it afterward.
+      expect(onAudit).toHaveBeenCalledWith(
+        expect.objectContaining({
+          targetKind: "codex_cronoton_run_leg",
+          targetId: legsBefore[2].id,
+          detail: expect.objectContaining({
+            legIndex: 2,
+            error: expect.stringContaining("did not deliver this cmd"),
+          }),
+        }),
+      );
+      // The broadcast call carried all 5 — leg 2's exclusion was Pythia's
+      // own per-cmd signal, not something this function filtered out
+      // beforehand.
+      expect(broadcast).toHaveBeenCalledTimes(1);
+      expect((broadcast.mock.calls[0][0] as unknown[]).length).toBe(K);
+      // Self-healing: released means immediately re-claimable, so
+      // driveRunOnce's own outer loop (within this SAME call) picks leg 2
+      // up again as the only remaining pending leg (batch.length === 1,
+      // falls to the existing single-submit path) and delivers it that way
+      // — proving the exclusion is a genuine retry signal, never a silent
+      // drop.
+      expect(submit).toHaveBeenCalledTimes(1);
+      const legsAfter = listRunLegs(runId, { db });
+      expect(legsAfter.every((l) => l.status === "submitted")).toBe(true);
+    });
+
+    it("(h) a broadcast response listing an index in excludedByGas releases that leg's claim identically to a null requestKey, and it is likewise self-healed via a retry before driveRunOnce returns", async () => {
+      const K = 4;
+      const runId = insertParallelStepWithLegs("rd-test-pythia-excluded-by-gas", K);
+      currentClient = makePythiaCapableClient();
+      broadcast.mockImplementation(async (cmds: unknown[]) => ({
+        chainId: 0,
+        requestKeys: cmds.map((_c, i) => (i === 1 ? null : `RK-${i}`)),
+        excludedByGas: [1],
+        perSource: [],
+      }));
+      const onAudit = vi.fn();
+      const legsBefore = listRunLegs(runId, { db }).sort((a, b) => a.leg_index - b.leg_index);
+
+      await driveRunOnce(runId, NOW, makeCtx({ onAudit }));
+
+      expect(onAudit).toHaveBeenCalledWith(
+        expect.objectContaining({ targetKind: "codex_cronoton_run_leg", targetId: legsBefore[1].id }),
+      );
+      expect(submit).toHaveBeenCalledTimes(1); // the self-healing retry
+      expect(listRunLegs(runId, { db }).every((l) => l.status === "submitted")).toBe(true);
+    });
+
+    it("(i) a bookkeeping failure AFTER successful delivery (markLegSubmitted throws for one already-delivered survivor, via a genuine concurrent claim-steal) does NOT release that leg's claim, and every OTHER survivor is still correctly marked submitted — the CRITICAL fix: delivery and bookkeeping have different failure semantics", async () => {
+      const K = 3;
+      const runId = insertParallelStepWithLegs("rd-test-pythia-post-delivery-bookkeeping-failure", K);
+      currentClient = makePythiaCapableClient();
+      // Simulate a genuine concurrent caller stealing leg #1's claim WHILE
+      // the broadcast call is in flight (a real possibility this codebase's
+      // own docs already describe — `executeNow` racing the background
+      // loop, or the stale-claim-lease sweep) — done as a side effect
+      // inside the mocked `broadcast` call itself, so it happens strictly
+      // between this function's own `claimLegForSubmit` (phase 1, already
+      // done by the time broadcast is called) and its `markLegSubmitted`
+      // (phase 2, not yet reached). The exact fencing token this function
+      // used is `NOW.toISOString()`; stealing the claim with a DIFFERENT
+      // token means this function's own eventual `markLegSubmitted` call
+      // for leg #1 will match zero rows and genuinely throw
+      // `LegAlreadySubmittedError` — not a mocked throw, the real one.
+      let stolenLegId: string | undefined;
+      broadcast.mockImplementation(async (cmds: unknown[]) => {
+        const legs = listRunLegs(runId, { db }).sort((a, b) => a.leg_index - b.leg_index);
+        stolenLegId = legs[1].id;
+        releaseLegClaim(stolenLegId, NOW.toISOString(), { db });
+        claimLegForSubmit(stolenLegId, "STOLEN-BY-CONCURRENT-CALLER", { db });
+        return {
+          chainId: 0,
+          requestKeys: cmds.map((_c, i) => `RK-${i}`),
+          excludedByGas: [],
+          perSource: [],
+        };
+      });
+      const onAudit = vi.fn();
+
+      await driveRunOnce(runId, NOW, makeCtx({ onAudit }));
+
+      const legs = listRunLegs(runId, { db }).sort((a, b) => a.leg_index - b.leg_index);
+      // The stolen leg: NOT released back to unclaimed (that would let a
+      // later pass rebuild and redeliver an ALREADY-delivered transaction —
+      // the exact double-submission this fix closes). Still carries the
+      // CONCURRENT caller's own claim token, status still pending (its own
+      // markLegSubmitted never ran either, since THIS function's call threw
+      // for it) — ownership now belongs to whoever holds that token, not to
+      // this function releasing it out from under them.
+      expect(legs[1].status).toBe("pending");
+      expect(legs[1].claimed_at).toBe("STOLEN-BY-CONCURRENT-CALLER");
+      // The other two survivors: genuinely delivered AND correctly recorded.
+      expect(legs[0].status).toBe("submitted");
+      expect(legs[2].status).toBe("submitted");
+      expect(onAudit).toHaveBeenCalledWith(
+        expect.objectContaining({
+          targetKind: "codex_cronoton_run_leg",
+          targetId: stolenLegId,
+          detail: expect.objectContaining({
+            error: expect.stringContaining("claim deliberately left in place, NOT released"),
+          }),
+        }),
+      );
+    });
+
+    it("(j) a delivery failure (broadcast rejects) audits ONE event PER leg, correctly paired targetKind:'codex_cronoton_run_leg' with that leg's OWN id — not one malformed event naming the run's id", async () => {
+      const K = 3;
+      const runId = insertParallelStepWithLegs("rd-test-pythia-audit-pairing", K);
+      currentClient = makePythiaCapableClient();
+      broadcast.mockRejectedValue(new Error("pythia broadcast failed"));
+      const onAudit = vi.fn();
+
+      await driveRunOnce(runId, NOW, makeCtx({ onAudit }));
+
+      const legs = listRunLegs(runId, { db }).sort((a, b) => a.leg_index - b.leg_index);
+      for (const leg of legs) {
+        expect(onAudit).toHaveBeenCalledWith(
+          expect.objectContaining({ targetKind: "codex_cronoton_run_leg", targetId: leg.id }),
+        );
+      }
+      // Never the run's own id passed off as a leg id.
+      expect(onAudit).not.toHaveBeenCalledWith(expect.objectContaining({ targetId: runId }));
+    });
+
+    it("(k) Config.pythiaBroadcastMaxLegs overrides the default 50-leg broadcast/batch threshold — set to 3, a 5-survivor batch routes through openBatch/appendToBatch/finalizeBatch instead of broadcast", async () => {
+      const K = 5;
+      const runId = insertParallelStepWithLegs("rd-test-pythia-broadcast-max-legs-override", K);
+      currentClient = makePythiaCapableClient();
+      openBatch.mockResolvedValue({ batchId: "BATCH-OVERRIDE", chainId: "0" });
+
+      await driveRunOnce(runId, NOW, makeCtx({ config: { pythiaBroadcastMaxLegs: 3 } }));
+
+      expect(broadcast).not.toHaveBeenCalled();
+      expect(openBatch).toHaveBeenCalledTimes(1);
+      expect(appendToBatch).toHaveBeenCalledTimes(1);
+      expect(finalizeBatch).toHaveBeenCalledWith("BATCH-OVERRIDE", K);
+      const legs = listRunLegs(runId, { db });
+      expect(legs.every((l) => l.status === "submitted" && l.batch_id === "BATCH-OVERRIDE")).toBe(true);
+    });
+  },
+);
+
+describe(
   "reconcileStrandedLegs — the RECOMMENDED COMPANION sweep: heals data already stranded BEFORE the zero-new-legs fix shipped, or by any other cause",
   () => {
     it("confirms a stranded leg under an ALREADY-TERMINAL (succeeded) run, from a real /poll success — exactly the hand-healing the handoff's own report describes", async () => {
@@ -2694,6 +3081,259 @@ describe(
 
       expect(result).toEqual({ confirmed: 0, failed: 0 });
       expect(pollRequestKeys).not.toHaveBeenCalled();
+    });
+  },
+);
+
+describe(
+  "reconcileExpiredBatchLegs — rebuilds a leg whose Pythia-custodied batch delivery genuinely expired, per expiredUndelivered (docs/work/pythia-batch-recovery/design.md)",
+  () => {
+    /** Seeds a run with one `submitted` leg carrying `batch_id`/`reference_tag`, mirroring `store/runs.test.ts`'s own `recoverExpiredBatchLeg` fixture style. `codexCronotonId` defaults to the shared "cc-1" fixture, but a test seeding TWO distinct runs in one call must pass a second, distinct cronoton id — `createRun` enforces at most one non-terminal run per cronoton. */
+    function seedSubmittedBatchLeg(
+      batchId: string,
+      referenceTag: string,
+      codexCronotonId = "cc-1",
+    ): { runId: string; legId: string } {
+      const runId = createRun({ codexCronotonId, stepCount: 1 }, { db });
+      const legId = insertRunLeg(
+        { runId, stepIndex: 0, legIndex: 0, definitionJson: JSON.stringify(makePlannedLeg("(a)")), referenceTag },
+        { db },
+      );
+      markLegSubmitted(legId, { requestKey: "RK-EXPIRED", chainId: "0" }, { db });
+      setLegBatchId(legId, batchId, { db });
+      return { runId, legId };
+    }
+
+    it("(a) recovers an expired-undelivered leg of a LIVE run back to pending, clearing request_key/chain_id/submitted_at/batch_id while leaving reference_tag unchanged, and audits pythia_expired_recovered", async () => {
+      const { runId, legId } = seedSubmittedBatchLeg("BATCH-A", "RT-A");
+      getBatchStatus.mockResolvedValue({
+        batchId: "BATCH-A",
+        chainId: "0",
+        total: 1,
+        finalized: true,
+        queued: 0,
+        placed: 0,
+        mined: 0,
+        expiredUndelivered: [{ index: 0, referenceTag: "RT-A" }],
+      });
+      currentClient = { dirtyRead, submit, listen, getBatchStatus };
+      const onAudit = vi.fn();
+
+      const result = await reconcileExpiredBatchLegs(makeCtx({ onAudit }));
+
+      expect(result).toEqual({ recovered: 1, failed: 0 });
+      const [leg] = listRunLegs(runId, { db });
+      expect(leg.status).toBe("pending");
+      expect(leg.request_key).toBeNull();
+      expect(leg.chain_id).toBeNull();
+      expect(leg.submitted_at).toBeNull();
+      expect(leg.batch_id).toBeNull();
+      expect(leg.reference_tag).toBe("RT-A");
+      expect(onAudit).toHaveBeenCalledTimes(1);
+      expect(onAudit).toHaveBeenCalledWith(
+        expect.objectContaining({ action: "codex_cronoton_run_leg.pythia_expired_recovered", targetId: legId }),
+      );
+    });
+
+    it("(b) flips the same leg to failed (never pending) when its owning run has already terminalized, and audits pythia_expired_on_terminal_run", async () => {
+      const { runId, legId } = seedSubmittedBatchLeg("BATCH-B", "RT-B");
+      db.prepare(`UPDATE codex_cronoton_runs SET status = 'failed' WHERE id = ?`).run(runId);
+      getBatchStatus.mockResolvedValue({
+        batchId: "BATCH-B",
+        chainId: "0",
+        total: 1,
+        finalized: true,
+        queued: 0,
+        placed: 0,
+        mined: 0,
+        expiredUndelivered: [{ index: 0, referenceTag: "RT-B" }],
+      });
+      currentClient = { dirtyRead, submit, listen, getBatchStatus };
+      const onAudit = vi.fn();
+
+      const result = await reconcileExpiredBatchLegs(makeCtx({ onAudit }));
+
+      expect(result).toEqual({ recovered: 0, failed: 1 });
+      const [leg] = listRunLegs(runId, { db });
+      expect(leg.status).toBe("failed");
+      expect(leg.error_message).toBeTruthy();
+      // Proves the terminal-run branch was taken DIRECTLY, never
+      // "recovered-then-separately-failed": `recoverExpiredBatchLeg`'s own
+      // reset clears these exact fields, and `markLegFailed` itself only
+      // ever matches a still-`submitted` row — so these staying non-null is
+      // the only way this leg could have reached `failed` here.
+      expect(leg.request_key).toBe("RK-EXPIRED");
+      expect(leg.chain_id).toBe("0");
+      expect(leg.batch_id).toBe("BATCH-B");
+      expect(onAudit).toHaveBeenCalledTimes(1);
+      expect(onAudit).toHaveBeenCalledWith(
+        expect.objectContaining({
+          action: "codex_cronoton_run_leg.pythia_expired_on_terminal_run",
+          targetId: legId,
+        }),
+      );
+    });
+
+    it("(c) two distinct batches each with one expired leg: getBatchStatus is called exactly once per distinct batchId, both legs recovered", async () => {
+      seedCronoton("cc-2");
+      seedSubmittedBatchLeg("BATCH-C1", "RT-C1");
+      seedSubmittedBatchLeg("BATCH-C2", "RT-C2", "cc-2");
+      getBatchStatus.mockImplementation(async (batchId: string) => ({
+        batchId,
+        chainId: "0",
+        total: 1,
+        finalized: true,
+        queued: 0,
+        placed: 0,
+        mined: 0,
+        expiredUndelivered: [{ index: 0, referenceTag: batchId === "BATCH-C1" ? "RT-C1" : "RT-C2" }],
+      }));
+      currentClient = { dirtyRead, submit, listen, getBatchStatus };
+
+      const result = await reconcileExpiredBatchLegs(makeCtx());
+
+      expect(result).toEqual({ recovered: 2, failed: 0 });
+      expect(getBatchStatus).toHaveBeenCalledTimes(2);
+      expect(getBatchStatus).toHaveBeenCalledWith("BATCH-C1");
+      expect(getBatchStatus).toHaveBeenCalledWith("BATCH-C2");
+    });
+
+    it("(d) one batch's getBatchStatus call rejecting does not throw and does not block a second, healthy batch in the same sweep", async () => {
+      seedCronoton("cc-2");
+      seedSubmittedBatchLeg("BATCH-BAD", "RT-BAD");
+      seedSubmittedBatchLeg("BATCH-GOOD", "RT-GOOD", "cc-2");
+      getBatchStatus.mockImplementation(async (batchId: string) => {
+        if (batchId === "BATCH-BAD") throw new Error("Pythia outage");
+        return {
+          batchId,
+          chainId: "0",
+          total: 1,
+          finalized: true,
+          queued: 0,
+          placed: 0,
+          mined: 0,
+          expiredUndelivered: [{ index: 0, referenceTag: "RT-GOOD" }],
+        };
+      });
+      currentClient = { dirtyRead, submit, listen, getBatchStatus };
+
+      const result = await reconcileExpiredBatchLegs(makeCtx());
+
+      expect(result).toEqual({ recovered: 1, failed: 0 });
+      expect(getBatchStatus).toHaveBeenCalledTimes(2);
+    });
+
+    it("(e) no mutation when getBatchStatus reports an empty expiredUndelivered (still queued/placed, not expired)", async () => {
+      const { runId } = seedSubmittedBatchLeg("BATCH-E", "RT-E");
+      getBatchStatus.mockResolvedValue({
+        batchId: "BATCH-E",
+        chainId: "0",
+        total: 1,
+        finalized: true,
+        queued: 1,
+        placed: 0,
+        mined: 0,
+        expiredUndelivered: [],
+      });
+      currentClient = { dirtyRead, submit, listen, getBatchStatus };
+
+      const result = await reconcileExpiredBatchLegs(makeCtx());
+
+      expect(result).toEqual({ recovered: 0, failed: 0 });
+      const [leg] = listRunLegs(runId, { db });
+      expect(leg.status).toBe("submitted");
+    });
+
+    it("(f) a client lacking getBatchStatus entirely is skipped without throwing", async () => {
+      seedSubmittedBatchLeg("BATCH-F", "RT-F");
+      currentClient = { dirtyRead, submit, listen }; // no getBatchStatus this pass
+
+      const result = await reconcileExpiredBatchLegs(makeCtx());
+
+      expect(result).toEqual({ recovered: 0, failed: 0 });
+    });
+
+    it("(g) an expiredUndelivered entry whose referenceTag matches no known leg (a foreign/stale tag) is skipped silently, no throw, no audit", async () => {
+      seedSubmittedBatchLeg("BATCH-G", "RT-G-REAL");
+      getBatchStatus.mockResolvedValue({
+        batchId: "BATCH-G",
+        chainId: "0",
+        total: 1,
+        finalized: true,
+        queued: 0,
+        placed: 0,
+        mined: 0,
+        expiredUndelivered: [{ index: 0, referenceTag: "RT-G-FOREIGN" }],
+      });
+      currentClient = { dirtyRead, submit, listen, getBatchStatus };
+      const onAudit = vi.fn();
+
+      const result = await reconcileExpiredBatchLegs(makeCtx({ onAudit }));
+
+      expect(result).toEqual({ recovered: 0, failed: 0 });
+      expect(onAudit).not.toHaveBeenCalled();
+    });
+
+    it("(h) a submitted leg with NO batch_id at all never appears in any batch grouping — getBatchStatus is never called when no leg in the fixture set carries a batch_id", async () => {
+      const runId = createRun({ codexCronotonId: "cc-1", stepCount: 1 }, { db });
+      const legId = insertRunLeg(
+        { runId, stepIndex: 0, legIndex: 0, definitionJson: JSON.stringify(makePlannedLeg("(a)")) },
+        { db },
+      );
+      markLegSubmitted(legId, { requestKey: "RK-NO-BATCH", chainId: "0" }, { db });
+      currentClient = { dirtyRead, submit, listen, getBatchStatus };
+
+      const result = await reconcileExpiredBatchLegs(makeCtx());
+
+      expect(result).toEqual({ recovered: 0, failed: 0 });
+      expect(getBatchStatus).not.toHaveBeenCalled();
+    });
+
+    it("(i) END-TO-END, review-found regression proof: a recovered leg is immediately re-claimable, and the VERY NEXT driveRunOnce call genuinely rebuilds and resubmits it with a fresh request key — not left inertly pending. Seeds through the REAL claim-then-submit path (claimLegForSubmit + a non-null claimedAt), matching production (handleSubmitLeg always supplies one), unlike this describe block's other fixtures which don't exercise claimed_at at all", async () => {
+      insertSingleStep("cc-1", 0);
+      const runId = createRun({ codexCronotonId: "cc-1", stepCount: 1 }, { db });
+      const legId = insertRunLeg(
+        { runId, stepIndex: 0, legIndex: 0, definitionJson: JSON.stringify(makePlannedLeg("(a)")), referenceTag: "RT-E2E" },
+        { db },
+      );
+      const claimedAt = NOW.toISOString();
+      expect(claimLegForSubmit(legId, claimedAt, { db })).toBe(true);
+      markLegSubmitted(legId, { requestKey: "RK-OLD-EXPIRED", chainId: "0", claimedAt }, { db });
+      setLegBatchId(legId, "BATCH-E2E", { db });
+      getBatchStatus.mockResolvedValue({
+        batchId: "BATCH-E2E",
+        chainId: "0",
+        total: 1,
+        finalized: true,
+        queued: 0,
+        placed: 0,
+        mined: 0,
+        expiredUndelivered: [{ index: 0, referenceTag: "RT-E2E" }],
+      });
+      currentClient = { dirtyRead, submit, listen, getBatchStatus };
+
+      const recovery = await reconcileExpiredBatchLegs(makeCtx());
+      expect(recovery).toEqual({ recovered: 1, failed: 0 });
+
+      // The actual proof: claimed_at is cleared, so the leg is genuinely
+      // re-claimable right now — NOT contingent on releaseExpiredLegClaims'
+      // own, unrelated lease sweep ever running.
+      const [recoveredLeg] = listRunLegs(runId, { db });
+      expect(recoveredLeg.status).toBe("pending");
+      expect(recoveredLeg.claimed_at).toBeNull();
+
+      // Now drive the run exactly as production would on its next tick —
+      // no manual claim/submit call, just the real driveRunOnce entrypoint.
+      // `currentClient` still only exposes `getBatchStatus` alongside the
+      // base three (no `broadcast`/`openBatch`), matching a single-leg step
+      // which bypasses the Pythia capability check entirely regardless.
+      await driveRunOnce(runId, NOW, makeCtx());
+
+      expect(submit).toHaveBeenCalledTimes(1); // genuinely rebuilt and resubmitted, not skipped
+      const [finalLeg] = listRunLegs(runId, { db });
+      expect(finalLeg.status).toBe("submitted");
+      expect(finalLeg.request_key).toBe("RK-1"); // the mock's default fresh key — NOT "RK-OLD-EXPIRED"
+      expect(finalLeg.request_key).not.toBe("RK-OLD-EXPIRED");
     });
   },
 );

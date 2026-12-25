@@ -236,6 +236,16 @@ export function installSchema(db: Database): void {
   // status enum value, so the existing CHECK constraint is untouched. See
   // `store/runs.ts`'s `claimLegForSubmit`/`releaseLegClaim`.
   ensureColumn(db, "codex_cronoton_run_legs", "claimed_at", "TEXT");
+  // Pythia batch store model (docs/work/pythia-batch-store-model): `batch_id`
+  // identifies which Pythia batch a leg was appended to (so a later pass can
+  // poll that batch's status), and `reference_tag` is the string tag sent to
+  // Pythia for that leg (so a batch-status response can be mapped back to the
+  // exact leg that needs rebuilding). Both nullable and additive via
+  // `ensureColumn` — never added to the `CREATE TABLE` literal — so a fresh
+  // install and an upgrade of an existing database both go through the one
+  // code path.
+  ensureColumn(db, "codex_cronoton_run_legs", "batch_id", "TEXT");
+  ensureColumn(db, "codex_cronoton_run_legs", "reference_tag", "TEXT");
   // Step-to-step yield carry: the NAME a step's confirmed on-chain return
   // value (mode:'single') or planner-returned yield (mode:'planner') gets
   // stored under in `codex_cronoton_run_yields`. Additive via `ensureColumn`,

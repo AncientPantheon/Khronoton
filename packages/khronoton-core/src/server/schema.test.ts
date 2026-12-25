@@ -337,6 +337,38 @@ describe("installSchema", () => {
     assertHasYieldAs(db);
   });
 
+  it("adds a nullable batch_id TEXT column to codex_cronoton_run_legs, on both a fresh install and a re-run", () => {
+    const assertHasBatchId = (handle: Database.Database) => {
+      const cols = handle
+        .prepare(`PRAGMA table_info(codex_cronoton_run_legs)`)
+        .all() as Array<{ name: string; notnull: number }>;
+      const batchId = cols.find((c) => c.name === "batch_id");
+      expect(batchId).toBeDefined();
+      expect(batchId?.notnull).toBe(0);
+    };
+
+    assertHasBatchId(db);
+
+    expect(() => installSchema(db)).not.toThrow();
+    assertHasBatchId(db);
+  });
+
+  it("adds a nullable reference_tag TEXT column to codex_cronoton_run_legs, on both a fresh install and a re-run", () => {
+    const assertHasReferenceTag = (handle: Database.Database) => {
+      const cols = handle
+        .prepare(`PRAGMA table_info(codex_cronoton_run_legs)`)
+        .all() as Array<{ name: string; notnull: number }>;
+      const referenceTag = cols.find((c) => c.name === "reference_tag");
+      expect(referenceTag).toBeDefined();
+      expect(referenceTag?.notnull).toBe(0);
+    };
+
+    assertHasReferenceTag(db);
+
+    expect(() => installSchema(db)).not.toThrow();
+    assertHasReferenceTag(db);
+  });
+
   it("adds try_single_tx_first (NOT NULL DEFAULT 0) and single_tx_mode (nullable, CHECK custom/default) to codex_cronotons, on both a fresh install and a re-run", () => {
     const assertShape = (handle: Database.Database) => {
       const cols = handle
