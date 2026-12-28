@@ -48,6 +48,7 @@ import {
   DEFAULT_MAX_REPLAN_ATTEMPTS,
   DEFAULT_SUBMIT_CONCURRENCY,
   PYTHIA_BROADCAST_MAX_LEGS,
+  PYTHIA_MAX_BATCH_ITEMS,
   RUN_STEP_DEADLINE_MS,
 } from "./seams.js";
 import { runWithBoundedConcurrency } from "./pure/bounded-concurrency.js";
@@ -935,6 +936,33 @@ async function submitBatchViaPythia(
   }
 
   if (survivors.length === 0) return false; // every claim already released above — nothing to deliver
+
+  // BUILD-TIME batch-size refusal (docs/work/pythia-chunking-sizing-v2/
+  // design.md §(e)): Pythia itself refuses a batch over this many items at
+  // `append`/`finalize` with a 413 — checked here, BEFORE any delivery call
+  // (`broadcast`/`openBatch`) is ever attempted, so an oversized fan-out
+  // fails loudly and immediately rather than after real network round
+  // trips, or silently. Checked before the `broadcastMaxLegs` branch below
+  // (not inside the batch-lifecycle branch only) so the ordering is correct
+  // by construction — in practice `PYTHIA_MAX_BATCH_ITEMS` (25,000) is
+  // always far above `PYTHIA_BROADCAST_MAX_LEGS` (50), so this only ever
+  // actually fires for the batch-lifecycle path today. Wave orchestration
+  // (signing a NEW batch once an earlier one drains) is deliberately NOT
+  // built here — declined for now, documented as the host's responsibility
+  // per the design doc; a later pass simply retries these same survivors
+  // once their claims are released below.
+  const maxBatchItems = Math.max(1, ctx.config?.pythiaMaxBatchItems ?? PYTHIA_MAX_BATCH_ITEMS);
+  if (survivors.length > maxBatchItems) {
+    for (const s of survivors) {
+      releaseLegClaim(s.legId, claimedAt, { db: ctx.db });
+      await auditSubmitFailed(
+        s.legId,
+        s.legIndex,
+        `Pythia batch refused locally: ${survivors.length} survivors exceeds the configured limit of ${maxBatchItems}`,
+      );
+    }
+    return false;
+  }
 
   // Every survivor shares one chainId/client (the batch's own capability
   // check already confirmed this before this function was ever called) — the

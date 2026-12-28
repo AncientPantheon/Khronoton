@@ -2988,6 +2988,41 @@ describe(
       const legs = listRunLegs(runId, { db });
       expect(legs.every((l) => l.status === "submitted" && l.batch_id === "BATCH-OVERRIDE")).toBe(true);
     });
+
+    it("(l) Config.pythiaMaxBatchItems refuses a survivor count over the configured cap BEFORE any delivery call — set to 3, a 4-survivor batch calls neither broadcast nor openBatch, every survivor's leg is released back to pending with claimed_at cleared, and onAudit fires once per survivor naming both the actual count and the limit", async () => {
+      const K = 4;
+      const runId = insertParallelStepWithLegs("rd-test-pythia-max-batch-items-over-limit", K);
+      currentClient = makePythiaCapableClient();
+      const onAudit = vi.fn();
+      const legsBefore = listRunLegs(runId, { db }).sort((a, b) => a.leg_index - b.leg_index);
+
+      await driveRunOnce(runId, NOW, makeCtx({ onAudit, config: { pythiaMaxBatchItems: 3 } }));
+
+      expect(broadcast).not.toHaveBeenCalled();
+      expect(openBatch).not.toHaveBeenCalled();
+      expect(appendToBatch).not.toHaveBeenCalled();
+      expect(finalizeBatch).not.toHaveBeenCalled();
+
+      const legsAfter = listRunLegs(runId, { db }).sort((a, b) => a.leg_index - b.leg_index);
+      expect(legsAfter).toHaveLength(K);
+      expect(legsAfter.every((l) => l.status === "pending")).toBe(true);
+      expect(legsAfter.every((l) => l.claimed_at === null)).toBe(true);
+
+      for (const leg of legsBefore) {
+        expect(onAudit).toHaveBeenCalledWith(
+          expect.objectContaining({
+            action: "codex_cronoton_run_leg.submit_failed",
+            result: "failure",
+            targetKind: "codex_cronoton_run_leg",
+            targetId: leg.id,
+            detail: expect.objectContaining({
+              legIndex: leg.leg_index,
+              error: expect.stringMatching(/4.*3|3.*4/),
+            }),
+          }),
+        );
+      }
+    });
   },
 );
 

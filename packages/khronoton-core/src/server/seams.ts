@@ -431,6 +431,8 @@ export interface Config {
   submitConcurrency?: number;
   /** See {@link PYTHIA_BROADCAST_MAX_LEGS}. */
   pythiaBroadcastMaxLegs?: number;
+  /** See {@link PYTHIA_MAX_BATCH_ITEMS}. */
+  pythiaMaxBatchItems?: number;
 }
 
 /** Default tick cadence (30s) — {@link Config.tickIntervalMs}. */
@@ -543,3 +545,15 @@ export const DEFAULT_SUBMIT_CONCURRENCY = 20;
  * delivered, not a count that may include legs excluded before delivery.
  */
 export const PYTHIA_BROADCAST_MAX_LEGS = 50;
+
+/**
+ * Pythia's own hard per-batch item cap — {@link Config.pythiaMaxBatchItems}.
+ * Per the v3.5.0 handoff §2(e): a single batch (whether delivered via
+ * `broadcast` or the `openBatch`/`appendToBatch`/`finalizeBatch` lifecycle)
+ * exceeding this many items is refused by Pythia itself at `append`/
+ * `finalize` with a 413 — this constant exists so `submitBatchViaPythia`
+ * (`runs-driver.ts`) can refuse the SAME oversized delivery locally, before
+ * any network call, rather than discovering the refusal only after a real
+ * `openBatch`/`appendToBatch` round trip.
+ */
+export const PYTHIA_MAX_BATCH_ITEMS = 25_000;

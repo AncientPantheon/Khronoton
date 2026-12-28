@@ -18,6 +18,7 @@ import type {
   PythiaBatchStatus,
   PythiaBroadcastResult,
 } from "../server/index.js";
+import { CHAINWEB_MAX_TTL_SECONDS } from "../server/pure/fanout-ttl.js";
 
 /**
  * Thrown by {@link validateReferenceTags} when a supplied `referenceTags`
@@ -66,40 +67,203 @@ export function validateReferenceTags(
 }
 
 /**
- * Splits `cmds` into consecutive groups of at most `chunkSize` (the final
- * group may be smaller). When `referenceTags` is supplied, it is split into
- * matching same-length, same-position groups alongside each `cmds` chunk;
- * when `referenceTags` is `undefined`, every returned chunk's `referenceTags`
- * is also `undefined` (never `[]`) — a caller downstream (e.g. the adapter's
- * `appendToBatch`) relies on this to decide whether to include a
- * `referenceTags` field in a given chunk's request body at all.
+ * Thrown by {@link validateLegTtl} when a cmd's own signed `meta.creationTime`/
+ * `meta.ttl` fail client-side validation — the cmd isn't a readable signed
+ * envelope, one of the two fields isn't numeric, or their sum exceeds the
+ * chain's ttl ceiling. The message names the offending index and what's
+ * wrong (mirroring {@link PythiaReferenceTagError}'s own convention) so a
+ * caller sees exactly what was wrong without re-deriving it from a generic
+ * `TypeError` or a server-side 500/feasibility rejection.
+ */
+export class PythiaLegTtlError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "PythiaLegTtlError";
+  }
+}
+
+/**
+ * A `creationTime` above this is implausible for a seconds-based Unix
+ * timestamp (~year 2286 in seconds) — a clean, generous threshold that
+ * distinguishes "this is actually milliseconds" from "this is a genuinely
+ * far-future seconds value," per the v3.5.0 handoff's own named failure mode.
+ */
+const CREATION_TIME_LOOKS_LIKE_MILLISECONDS_THRESHOLD = 10_000_000_000;
+
+/**
+ * Validates every cmd's own signed `meta.creationTime`/`meta.ttl`,
+ * synchronously and before any HTTP call — the same discipline
+ * {@link validateReferenceTags} already establishes in this file, closing
+ * the handoff's two named "accidental cross-consumer denial-of-service"
+ * failure modes (a non-numeric ttl/creationTime, or an expiry beyond the
+ * chain's ttl ceiling) at the earliest possible point rather than letting
+ * them ride all the way to Pythia's own backlog-wide feasibility check,
+ * where they'd count against every OTHER consumer sharing the gateway while
+ * being immune to Pythia's own per-leg check.
+ *
+ * For each cmd at index `i`: if the cmd is not shaped `{ cmd: string, ... }`
+ * (the real signed-envelope shape — `hash`/`sigs`/`cmd`), or `cmd.cmd` does
+ * not `JSON.parse` to an object with a `.meta` object, throws naming index
+ * `i` and "cmd is not a readable signed envelope" — unreadable is unreadable,
+ * regardless of why. Otherwise reads `meta.creationTime`/`meta.ttl`; if
+ * either is not `typeof "number"`, throws naming the index, the field, and
+ * its actual `typeof`/value. If both are numbers, computes `creationTime +
+ * ttl` and compares it against `Date.now() / 1000 + CHAINWEB_MAX_TTL_SECONDS`
+ * — if the expiry exceeds that, throws naming the index and the computed
+ * expiry vs. the ceiling. When `creationTime` itself is implausibly large for
+ * a seconds-based Unix timestamp (see
+ * {@link CREATION_TIME_LOOKS_LIKE_MILLISECONDS_THRESHOLD}), the thrown
+ * message EXPLICITLY calls out "creationTime looks like milliseconds, not
+ * seconds" in addition to the ceiling violation — the handoff's own named,
+ * specific failure mode deserves a message that says so directly, not only
+ * the generic ceiling message.
+ */
+export function validateLegTtl(cmds: unknown[]): void {
+  for (let i = 0; i < cmds.length; i++) {
+    const entry = cmds[i];
+    const cmdField =
+      entry && typeof entry === "object" ? (entry as { cmd?: unknown }).cmd : undefined;
+    if (typeof cmdField !== "string") {
+      throw new PythiaLegTtlError(
+        `cmds[${i}] is not a readable signed envelope: expected a { cmd: string, ... } shape`,
+      );
+    }
+
+    let parsedCmd: unknown;
+    try {
+      parsedCmd = JSON.parse(cmdField);
+    } catch {
+      throw new PythiaLegTtlError(
+        `cmds[${i}] is not a readable signed envelope: .cmd did not JSON.parse to a value`,
+      );
+    }
+    const meta =
+      parsedCmd && typeof parsedCmd === "object" ? (parsedCmd as { meta?: unknown }).meta : undefined;
+    if (!meta || typeof meta !== "object") {
+      throw new PythiaLegTtlError(
+        `cmds[${i}] is not a readable signed envelope: .cmd did not parse to an object with a .meta object`,
+      );
+    }
+
+    const { creationTime, ttl } = meta as { creationTime?: unknown; ttl?: unknown };
+    if (typeof creationTime !== "number") {
+      throw new PythiaLegTtlError(
+        `cmds[${i}].meta.creationTime must be a number, got ${typeof creationTime} (${JSON.stringify(creationTime)})`,
+      );
+    }
+    if (typeof ttl !== "number") {
+      throw new PythiaLegTtlError(
+        `cmds[${i}].meta.ttl must be a number, got ${typeof ttl} (${JSON.stringify(ttl)})`,
+      );
+    }
+
+    const expiry = creationTime + ttl;
+    const ceiling = Date.now() / 1000 + CHAINWEB_MAX_TTL_SECONDS;
+    if (expiry > ceiling) {
+      const millisecondsHint =
+        creationTime > CREATION_TIME_LOOKS_LIKE_MILLISECONDS_THRESHOLD
+          ? ` creationTime (${creationTime}) looks like milliseconds, not seconds — it is implausibly large for a seconds-based Unix timestamp.`
+          : "";
+      throw new PythiaLegTtlError(
+        `cmds[${i}]: meta.creationTime + meta.ttl (${expiry}) exceeds the chain's ttl ceiling (${ceiling}).${millisecondsHint}`,
+      );
+    }
+  }
+}
+
+/** {@link chunkPairs}'s options: a byte budget alongside the original count bound. */
+export interface ChunkPairsOptions<T> {
+  /** A chunk never holds more than this many cmds, regardless of bytes. */
+  chunkSize: number;
+  /** A chunk never accumulates more than this many bytes, regardless of count
+   *  — except a single cmd whose own size alone exceeds this still becomes
+   *  its own chunk-of-one (see {@link chunkPairs}'s own doc). */
+  maxChunkBytes: number;
+  /** Measures one cmd's serialized byte size. Injected rather than hardcoded
+   *  so this pure function stays dependency-free and testable with simple
+   *  fake sizes — see the real measurer used by `appendToBatch`, which uses
+   *  `TextEncoder` byte length, never `.length`/character count. */
+  measureBytes: (cmd: T) => number;
+}
+
+/**
+ * Splits `cmds` into consecutive groups bounded by BOTH `chunkSize` (a count)
+ * and `maxChunkBytes` (a byte budget, measured per-cmd via `measureBytes`) —
+ * a chunk never exceeds either limit. Accumulates cmds into the current chunk
+ * while `currentBytes + measureBytes(nextCmd) <= maxChunkBytes AND
+ * chunk.length < chunkSize`; flushes and starts a new chunk otherwise. A
+ * single cmd whose own size alone exceeds `maxChunkBytes` still becomes its
+ * own chunk-of-one — the first cmd placed into an empty chunk is always
+ * accepted, even if it alone blows the byte budget, so a cmd is never
+ * dropped, never skipped, and chunking never stalls. When `referenceTags` is
+ * supplied, it is split into matching same-length, same-position groups
+ * alongside each `cmds` chunk; when `referenceTags` is `undefined`, every
+ * returned chunk's `referenceTags` is also `undefined` (never `[]`) — a
+ * caller downstream (e.g. the adapter's `appendToBatch`) relies on this to
+ * decide whether to include a `referenceTags` field in a given chunk's
+ * request body at all.
  */
 export function chunkPairs<T>(
   cmds: T[],
   referenceTags: Array<string | null | undefined> | undefined,
-  chunkSize: number,
+  options: ChunkPairsOptions<T>,
 ): Array<{
   cmds: T[];
   referenceTags: Array<string | null | undefined> | undefined;
 }> {
-  // chunkSize <= 0 would make `start += chunkSize` never advance (0) or only
-  // ever move backward (negative), looping forever for any non-empty `cmds`
-  // — a misconfiguration, not a bad response, so it gets a clear synchronous
-  // throw here rather than hanging the calling process indefinitely.
+  const { chunkSize, maxChunkBytes, measureBytes } = options;
+  // Unlike the OLD count-only `chunkPairs` (which drove its loop by
+  // `start += chunkSize` and could genuinely hang forever on a non-positive
+  // chunkSize), this accumulation loop iterates `cmds` directly with a plain
+  // `for...of`, always advancing by one real cmd per iteration regardless of
+  // `chunkSize`/`maxChunkBytes` — a `chunkSize <= 0` here degrades to "every
+  // chunk ends up holding exactly 1 cmd" (the "first cmd in an empty chunk
+  // always gets added" exception alone admits it), never an infinite loop.
+  // Still rejected: a non-positive `chunkSize` is unambiguously a
+  // misconfiguration (there is no such thing as a batch of at-most-zero
+  // cmds), so it gets the same clear, fail-fast synchronous throw as before,
+  // on correctness grounds rather than a hang risk that no longer applies.
   if (!(chunkSize > 0)) {
     throw new Error(`chunkSize must be a positive number, got ${chunkSize}`);
   }
+  // Same reasoning for maxChunkBytes: a non-positive value is nonsensical
+  // configuration (every chunk would still get exactly 1 cmd via the "first
+  // cmd always gets added" exception, never fewer), so it is rejected on the
+  // same correctness grounds — not because anything here could hang.
+  if (!(maxChunkBytes > 0)) {
+    throw new Error(`maxChunkBytes must be a positive number, got ${maxChunkBytes}`);
+  }
+
   const chunks: Array<{
     cmds: T[];
     referenceTags: Array<string | null | undefined> | undefined;
   }> = [];
-  for (let start = 0; start < cmds.length; start += chunkSize) {
-    const end = Math.min(start + chunkSize, cmds.length);
+  let chunkStart = 0;
+  let currentCmds: T[] = [];
+  let currentBytes = 0;
+
+  const flush = () => {
+    if (currentCmds.length === 0) return;
     chunks.push({
-      cmds: cmds.slice(start, end),
-      referenceTags: referenceTags?.slice(start, end),
+      cmds: currentCmds,
+      referenceTags: referenceTags?.slice(chunkStart, chunkStart + currentCmds.length),
     });
+    chunkStart += currentCmds.length;
+    currentCmds = [];
+    currentBytes = 0;
+  };
+
+  for (const cmd of cmds) {
+    const cmdBytes = measureBytes(cmd);
+    const hasRoom =
+      currentCmds.length === 0 || // first cmd in an empty chunk always gets added
+      (currentBytes + cmdBytes <= maxChunkBytes && currentCmds.length < chunkSize);
+    if (!hasRoom) flush();
+    currentCmds.push(cmd);
+    currentBytes += cmdBytes;
   }
+  flush();
+
   return chunks;
 }
 
@@ -112,7 +276,10 @@ export function chunkPairs<T>(
  * most common integration bug it calls out). `chunkSize` (default 1000, the
  * spec's own recommended round number — a signed cmd is ~400-500 bytes
  * against a 1MB/request limit) bounds how many `cmds` ride in a single
- * `appendToBatch` HTTP chunk.
+ * `appendToBatch` HTTP chunk. `maxChunkBytes` (default `4 * 1024 * 1024`,
+ * half of Pythia's 8 MiB `/append` ceiling, per the v3.5.0 handoff) bounds
+ * the same chunk by byte size instead of count — a chunk never exceeds
+ * EITHER limit; see {@link chunkPairs}.
  *
  * `refreshApiKey`, when provided, is called AT MOST ONCE per request on the
  * exact 401 body `{"error":"invalid or expired connector key"}` (spec §2.2)
@@ -128,6 +295,9 @@ export interface PythiaConfig {
   baseUrl: string;
   apiKey: string;
   chunkSize?: number;
+  /** Default `4 * 1024 * 1024` — half of Pythia's 8 MiB `/append` ceiling,
+   *  per the v3.5.0 handoff. */
+  maxChunkBytes?: number;
   refreshApiKey?: () => Promise<string>;
 }
 
@@ -235,6 +405,74 @@ async function pythiaRequest(
   throw new PythiaHttpError(action, res.status, code, parsedBody);
 }
 
+/** A short, fixed pause between `appendChunkWithRetry`'s bounded 5xx/network retries — not latency-sensitive, just enough to never busy-loop at zero delay. */
+const APPEND_CHUNK_RETRY_DELAY_MS = 25;
+
+/** 1 initial attempt + 2 retries, per the v3.5.0 handoff's bounded-retry ask for 5xx/network errors only (never 400/413, which have their own deterministic handling — see {@link appendChunkWithRetry}). */
+const APPEND_CHUNK_MAX_ATTEMPTS = 3;
+
+function delay(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+/** One `appendToBatch` chunk, as sent in a single POST body. */
+interface AppendChunk {
+  cmds: unknown[];
+  referenceTags: Array<string | null | undefined> | undefined;
+}
+
+/**
+ * Delivers one `appendToBatch` chunk via `send`, applying the v3.5.0
+ * handoff's two chunk-level resilience rules on top of `send`'s own
+ * zero-retry `pythiaRequest` call:
+ *
+ * - **413 (body too large):** deterministic — resubmitting the identical
+ *   body changes nothing (the 2026-12-27 outage's own root cause, one layer
+ *   up). Instead, halve the chunk by cmd count and attempt each half IN ITS
+ *   PLACE, sequentially (never both halves concurrently) — recursively, so a
+ *   half that itself still 413s halves again. A chunk already down to 1 cmd
+ *   has nothing smaller to try: the original `PythiaHttpError` (its
+ *   `.message`/`.rawBody` already carry the server's real response) is
+ *   re-thrown immediately, no further attempt made.
+ * - **5xx or network failure (`.status >= 500` or `.status === 0`):** a
+ *   genuinely transient failure, blindly retried up to
+ *   {@link APPEND_CHUNK_MAX_ATTEMPTS} total attempts with a short delay
+ *   between them. After exhausting retries, the final `PythiaHttpError`
+ *   propagates unchanged.
+ *
+ * Every other status (400/413-already-handled-above) is explicitly
+ * deterministic per the handoff's own §3 and is never retried here — it
+ * propagates on the very first attempt, unchanged from `appendToBatch`'s
+ * pre-existing behavior.
+ */
+async function appendChunkWithRetry(chunk: AppendChunk, send: (chunk: AppendChunk) => Promise<void>): Promise<void> {
+  let attempt = 0;
+  for (;;) {
+    attempt++;
+    try {
+      await send(chunk);
+      return;
+    } catch (err) {
+      if (!(err instanceof PythiaHttpError)) throw err;
+
+      if (err.status === 413) {
+        if (chunk.cmds.length <= 1) throw err;
+        const mid = Math.ceil(chunk.cmds.length / 2);
+        const first: AppendChunk = { cmds: chunk.cmds.slice(0, mid), referenceTags: chunk.referenceTags?.slice(0, mid) };
+        const second: AppendChunk = { cmds: chunk.cmds.slice(mid), referenceTags: chunk.referenceTags?.slice(mid) };
+        // Sequential, not Promise.all: never attempt both halves concurrently.
+        await appendChunkWithRetry(first, send);
+        await appendChunkWithRetry(second, send);
+        return;
+      }
+
+      const isRetryableFailure = err.status >= 500 || err.status === 0;
+      if (!isRetryableFailure || attempt >= APPEND_CHUNK_MAX_ATTEMPTS) throw err;
+      await delay(APPEND_CHUNK_RETRY_DELAY_MS);
+    }
+  }
+}
+
 /**
  * Wraps any existing `ChainRuntime` (typically `createStoachainRuntime`'s
  * output) so every client it hands out also speaks Pythia's `broadcast`/
@@ -266,6 +504,7 @@ export function withPythiaBatching(
         ...real,
         broadcast: async (cmds, referenceTags) => {
           validateReferenceTags(cmds, referenceTags);
+          validateLegTtl(cmds);
           const body: { cmds: unknown[]; referenceTags?: Array<string | null | undefined> } = {
             cmds,
           };
@@ -293,10 +532,13 @@ export function withPythiaBatching(
         },
         appendToBatch: async (batchId, cmds, referenceTags) => {
           validateReferenceTags(cmds, referenceTags);
-          const chunks = chunkPairs(cmds, referenceTags, config.chunkSize ?? 1000);
-          // Sequential, not Promise.all: a failure on chunk N must stop chunk
-          // N+1 from ever being attempted (no partial-success swallowing).
-          for (const chunk of chunks) {
+          validateLegTtl(cmds);
+          const chunks = chunkPairs(cmds, referenceTags, {
+            chunkSize: config.chunkSize ?? 1000,
+            maxChunkBytes: config.maxChunkBytes ?? 4 * 1024 * 1024,
+            measureBytes: (cmd) => new TextEncoder().encode(JSON.stringify(cmd)).length,
+          });
+          const send = async (chunk: AppendChunk): Promise<void> => {
             const body: {
               cmds: unknown[];
               referenceTags?: Array<string | null | undefined>;
@@ -312,6 +554,13 @@ export function withPythiaBatching(
               config,
               keyHolder,
             );
+          };
+          // Sequential, not Promise.all: a failure on chunk N (after
+          // appendChunkWithRetry's own 413-halving/5xx-retry handling is
+          // exhausted) must stop chunk N+1 from ever being attempted (no
+          // partial-success swallowing).
+          for (const chunk of chunks) {
+            await appendChunkWithRetry(chunk, send);
           }
         },
         finalizeBatch: async (batchId, totalExpected) => {

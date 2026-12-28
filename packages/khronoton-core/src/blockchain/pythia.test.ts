@@ -1,13 +1,45 @@
 import { describe, it, expect, vi, afterEach } from "vitest";
 import type { ChainRuntime } from "../server/index.js";
+import { CHAINWEB_MAX_TTL_SECONDS } from "../server/pure/fanout-ttl.js";
 import {
   PythiaReferenceTagError,
   PythiaHttpError,
+  PythiaLegTtlError,
   validateReferenceTags,
+  validateLegTtl,
   chunkPairs,
   withPythiaBatching,
   type PythiaConfig,
 } from "./pythia.js";
+
+/**
+ * A minimal fake "signed envelope" — the real shape every production `cmds`
+ * entry takes (`built.signed` in `runs-driver.ts`'s `submitBatchViaPythia`):
+ * `{ cmd: <JSON string with a .meta object>, hash, sigs }`, matching this
+ * file's own `createTransaction`/`universalSignTransaction` fixture style
+ * used elsewhere in this package's test suite. Defaults to a well-formed
+ * `creationTime`/`ttl` comfortably within the chainweb ceiling, so a test
+ * whose own point is NOT ttl validation gets a cmd `validateLegTtl` passes
+ * silently; `metaOverrides` lets a ttl-focused test inject the exact
+ * malformed field it's testing.
+ */
+function signedCmd(metaOverrides: Record<string, unknown> = {}): { cmd: string; hash: string; sigs: Array<{ sig: string }> } {
+  return {
+    cmd: JSON.stringify({
+      meta: {
+        creationTime: Math.floor(Date.now() / 1000),
+        ttl: 600,
+        gasLimit: 1000,
+        gasPrice: 0.0000001,
+        sender: "k:test",
+        chainId: "0",
+        ...metaOverrides,
+      },
+    }),
+    hash: "HASH",
+    sigs: [{ sig: "x" }],
+  };
+}
 
 describe("validateReferenceTags", () => {
   it("passes silently for an all-strings array matching cmds.length", () => {
@@ -66,11 +98,65 @@ describe("validateReferenceTags", () => {
   });
 });
 
+describe("validateLegTtl", () => {
+  it("(m) a well-formed cmd with numeric creationTime/ttl well within the ceiling passes (no throw)", () => {
+    expect(() => validateLegTtl([signedCmd()])).not.toThrow();
+  });
+
+  it("(n) meta.ttl as the STRING '3600' throws, naming the index and the string value", () => {
+    const cmds = [signedCmd({ ttl: "3600" })];
+    expect(() => validateLegTtl(cmds)).toThrow(PythiaLegTtlError);
+    expect(() => validateLegTtl(cmds)).toThrow(/cmds\[0\]/);
+    expect(() => validateLegTtl(cmds)).toThrow(/3600/);
+  });
+
+  it("(o) meta.creationTime as a plausible MILLISECONDS value (Date.now() itself) throws with the specific 'looks like milliseconds' wording", () => {
+    const cmds = [signedCmd({ creationTime: Date.now(), ttl: 600 })];
+    expect(() => validateLegTtl(cmds)).toThrow(PythiaLegTtlError);
+    expect(() => validateLegTtl(cmds)).toThrow(/milliseconds, not seconds/);
+  });
+
+  it("(p) a numeric creationTime/ttl pair whose sum is just past the ceiling throws with the ceiling-violation message, WITHOUT the milliseconds wording", () => {
+    const nowSeconds = Math.floor(Date.now() / 1000);
+    const cmds = [signedCmd({ creationTime: nowSeconds, ttl: CHAINWEB_MAX_TTL_SECONDS + 10 })];
+    expect(() => validateLegTtl(cmds)).toThrow(PythiaLegTtlError);
+    try {
+      validateLegTtl(cmds);
+      expect.unreachable("validateLegTtl should have thrown");
+    } catch (err) {
+      expect((err as Error).message).toMatch(/cmds\[0\]/);
+      expect((err as Error).message).not.toMatch(/milliseconds/);
+    }
+  });
+
+  it("(q) a cmd whose .cmd field isn't valid JSON throws, naming the index", () => {
+    const cmds = [{ cmd: "not valid json{", hash: "HASH", sigs: [] }];
+    expect(() => validateLegTtl(cmds)).toThrow(PythiaLegTtlError);
+    expect(() => validateLegTtl(cmds)).toThrow(/cmds\[0\]/);
+  });
+
+  it("(r) an array of multiple cmds where only the SECOND is invalid names index 1, not 0", () => {
+    const cmds = [signedCmd(), { cmd: "not valid json{", hash: "HASH", sigs: [] }];
+    expect(() => validateLegTtl(cmds)).toThrow(/cmds\[1\]/);
+  });
+});
+
+// A count-only options object for tests that only care about `chunkSize`
+// behavior (unaffected by byte budgeting): `measureBytes` always reports 0,
+// so the byte budget can never be the thing that triggers a split.
+function countOnly(chunkSize: number): {
+  chunkSize: number;
+  maxChunkBytes: number;
+  measureBytes: (cmd: unknown) => number;
+} {
+  return { chunkSize, maxChunkBytes: 1_000_000, measureBytes: () => 0 };
+}
+
 describe("chunkPairs", () => {
   it("returns exactly one chunk containing everything when cmds.length <= chunkSize", () => {
     const cmds = [1, 2, 3, 4, 5];
     const referenceTags = ["t1", "t2", "t3", "t4", "t5"];
-    const result = chunkPairs(cmds, referenceTags, 1000);
+    const result = chunkPairs(cmds, referenceTags, countOnly(1000));
     expect(result).toHaveLength(1);
     expect(result[0].cmds).toEqual(cmds);
     expect(result[0].referenceTags).toEqual(referenceTags);
@@ -79,7 +165,7 @@ describe("chunkPairs", () => {
   it("splits 2500 cmds with chunkSize=1000 into three chunks of sizes [1000, 1000, 500]", () => {
     const cmds = Array.from({ length: 2500 }, (_, i) => i);
     const referenceTags = Array.from({ length: 2500 }, (_, i) => `tag-${i}`);
-    const result = chunkPairs(cmds, referenceTags, 1000);
+    const result = chunkPairs(cmds, referenceTags, countOnly(1000));
     expect(result).toHaveLength(3);
     expect(result[0].cmds).toHaveLength(1000);
     expect(result[1].cmds).toHaveLength(1000);
@@ -93,20 +179,101 @@ describe("chunkPairs", () => {
   });
 
   it("throws for a chunkSize of 0 instead of looping forever", () => {
-    expect(() => chunkPairs([1, 2, 3], undefined, 0)).toThrow(/chunkSize/);
+    expect(() => chunkPairs([1, 2, 3], undefined, countOnly(0))).toThrow(/chunkSize/);
   });
 
   it("throws for a negative chunkSize instead of looping forever", () => {
-    expect(() => chunkPairs([1, 2, 3], undefined, -1)).toThrow(/chunkSize/);
+    expect(() => chunkPairs([1, 2, 3], undefined, countOnly(-1))).toThrow(/chunkSize/);
   });
 
   it("leaves every chunk's referenceTags undefined (never []) when referenceTags is omitted", () => {
     const cmds = Array.from({ length: 2500 }, (_, i) => i);
-    const result = chunkPairs(cmds, undefined, 1000);
+    const result = chunkPairs(cmds, undefined, countOnly(1000));
     expect(result).toHaveLength(3);
     for (const chunk of result) {
       expect(chunk.referenceTags).toBeUndefined();
     }
+  });
+
+  it("(a) cmds comfortably under both the count and byte limits produce exactly one chunk", () => {
+    const cmds = [1, 2, 3];
+    const result = chunkPairs(cmds, undefined, {
+      chunkSize: 1000,
+      maxChunkBytes: 1000,
+      measureBytes: () => 10,
+    });
+    expect(result).toHaveLength(1);
+    expect(result[0].cmds).toEqual(cmds);
+  });
+
+  it("(b) cmds whose cumulative byte size would exceed maxChunkBytes mid-way split into two chunks at the right boundary", () => {
+    // Each cmd is a fixed 40 bytes; maxChunkBytes=100 fits 2 (80) but not a 3rd (120).
+    const cmds = [1, 2, 3, 4, 5];
+    const result = chunkPairs(cmds, undefined, {
+      chunkSize: 1000,
+      maxChunkBytes: 100,
+      measureBytes: () => 40,
+    });
+    expect(result).toHaveLength(3);
+    expect(result[0].cmds).toEqual([1, 2]);
+    expect(result[1].cmds).toEqual([3, 4]);
+    expect(result[2].cmds).toEqual([5]);
+  });
+
+  it("(c) a single cmd whose own size alone exceeds maxChunkBytes still produces its own chunk of exactly that one cmd", () => {
+    const cmds = [1, 2, 3];
+    const result = chunkPairs(cmds, undefined, {
+      chunkSize: 1000,
+      // cmd `2` alone (size 500) blows the 100-byte budget by itself.
+      maxChunkBytes: 100,
+      measureBytes: (cmd) => (cmd === 2 ? 500 : 10),
+    });
+    expect(result).toHaveLength(3);
+    expect(result[0].cmds).toEqual([1]);
+    // The single most important new case: cmd `2` is neither dropped, nor
+    // merged into a larger chunk, nor does it cause an infinite loop — it
+    // becomes a chunk of exactly itself.
+    expect(result[1].cmds).toEqual([2]);
+    expect(result[2].cmds).toEqual([3]);
+  });
+
+  it("(d) chunkSize still acts as a secondary bound even when bytes would allow more per chunk", () => {
+    const cmds = [1, 2, 3, 4, 5];
+    const result = chunkPairs(cmds, undefined, {
+      chunkSize: 2,
+      maxChunkBytes: 1_000_000, // large enough to fit all 5 cmds by bytes alone
+      measureBytes: () => 1,
+    });
+    expect(result).toHaveLength(3);
+    for (const chunk of result) {
+      expect(chunk.cmds.length).toBeLessThanOrEqual(2);
+    }
+    expect(result[0].cmds).toEqual([1, 2]);
+    expect(result[1].cmds).toEqual([3, 4]);
+    expect(result[2].cmds).toEqual([5]);
+  });
+
+  it("(e) maxChunkBytes <= 0 throws synchronously, matching the chunkSize <= 0 guard's style", () => {
+    expect(() =>
+      chunkPairs([1, 2, 3], undefined, { chunkSize: 1000, maxChunkBytes: 0, measureBytes: () => 1 }),
+    ).toThrow(/maxChunkBytes/);
+    expect(() =>
+      chunkPairs([1, 2, 3], undefined, { chunkSize: 1000, maxChunkBytes: -1, measureBytes: () => 1 }),
+    ).toThrow(/maxChunkBytes/);
+  });
+
+  it("(f) referenceTags stays correctly sliced in lockstep with the new byte-aware chunk boundaries", () => {
+    const cmds = [1, 2, 3, 4, 5];
+    const referenceTags = ["t1", "t2", "t3", "t4", "t5"];
+    const result = chunkPairs(cmds, referenceTags, {
+      chunkSize: 1000,
+      maxChunkBytes: 100,
+      measureBytes: () => 40,
+    });
+    expect(result).toHaveLength(3);
+    expect(result[0].referenceTags).toEqual(["t1", "t2"]);
+    expect(result[1].referenceTags).toEqual(["t3", "t4"]);
+    expect(result[2].referenceTags).toEqual(["t5"]);
   });
 });
 
@@ -160,14 +327,15 @@ describe("withPythiaBatching — fetch-backed methods", () => {
     }));
     vi.stubGlobal("fetch", fetchMock);
     const client = makeClient();
-    await expect(client.broadcast!(["cmd1", "cmd2"], ["tag-1", null])).resolves.toEqual(mockResult);
+    const cmds = [signedCmd(), signedCmd()];
+    await expect(client.broadcast!(cmds, ["tag-1", null])).resolves.toEqual(mockResult);
     expect(fetchMock).toHaveBeenCalledTimes(1);
     const [url, init] = fetchMock.mock.calls[0] as unknown as [string, RequestInit & { headers: Record<string, string> }];
     expect(url).toBe(`${cfg.baseUrl}/stoachain/broadcast`);
     expect(init.method).toBe("POST");
     expect(init.headers["x-pythia-key"]).toBe(cfg.apiKey);
     expect(JSON.parse(init.body as string)).toEqual({
-      cmds: ["cmd1", "cmd2"],
+      cmds,
       referenceTags: ["tag-1", null],
     });
   });
@@ -184,7 +352,7 @@ describe("withPythiaBatching — fetch-backed methods", () => {
       vi.fn(async () => ({ ok: true, status: 200, json: async () => mockResult })),
     );
     const client = makeClient();
-    const result = await client.broadcast!(["cmd1", "cmd2", "cmd3", "cmd4"]);
+    const result = await client.broadcast!([signedCmd(), signedCmd(), signedCmd(), signedCmd()]);
     expect(result.requestKeys).toEqual(["key-1", null, "key-3"]);
     expect(result.excludedByGas).toEqual([3]);
   });
@@ -197,8 +365,8 @@ describe("withPythiaBatching — fetch-backed methods", () => {
     }));
     vi.stubGlobal("fetch", fetchMock);
     const client = makeClient();
-    await expect(client.broadcast!(["cmd1"])).rejects.toThrow(/401/);
-    await expect(client.broadcast!(["cmd1"])).rejects.toThrow(/invalid api key/);
+    await expect(client.broadcast!([signedCmd()])).rejects.toThrow(/401/);
+    await expect(client.broadcast!([signedCmd()])).rejects.toThrow(/invalid api key/);
   });
 
   it("a non-2xx response rejects with a PythiaHttpError carrying the exact status and Pythia's own 'code' discriminator", async () => {
@@ -212,7 +380,7 @@ describe("withPythiaBatching — fetch-backed methods", () => {
     );
     const client = makeClient();
     try {
-      await client.broadcast!(["cmd1"]);
+      await client.broadcast!([signedCmd()]);
       expect.unreachable("broadcast should have rejected");
     } catch (err) {
       expect(err).toBeInstanceOf(PythiaHttpError);
@@ -228,7 +396,7 @@ describe("withPythiaBatching — fetch-backed methods", () => {
     );
     const client = makeClient();
     try {
-      await client.broadcast!(["cmd1"]);
+      await client.broadcast!([signedCmd()]);
       expect.unreachable("broadcast should have rejected");
     } catch (err) {
       expect((err as PythiaHttpError).status).toBe(500);
@@ -255,7 +423,7 @@ describe("withPythiaBatching — fetch-backed methods", () => {
       });
     vi.stubGlobal("fetch", fetchMock);
     const client = makeClient({ ...cfg, refreshApiKey });
-    const result = await client.broadcast!(["cmd1"]);
+    const result = await client.broadcast!([signedCmd()]);
     expect(result.requestKeys).toEqual(["k1"]);
     expect(refreshApiKey).toHaveBeenCalledTimes(1);
     expect(fetchMock).toHaveBeenCalledTimes(2);
@@ -276,7 +444,7 @@ describe("withPythiaBatching — fetch-backed methods", () => {
     }));
     vi.stubGlobal("fetch", fetchMock);
     const client = makeClient({ ...cfg, refreshApiKey });
-    await expect(client.broadcast!(["cmd1"])).rejects.toThrow(PythiaHttpError);
+    await expect(client.broadcast!([signedCmd()])).rejects.toThrow(PythiaHttpError);
     expect(refreshApiKey).not.toHaveBeenCalled();
     expect(fetchMock).toHaveBeenCalledTimes(1);
   });
@@ -293,7 +461,7 @@ describe("withPythiaBatching — fetch-backed methods", () => {
     }));
     vi.stubGlobal("fetch", fetchMock);
     const client = makeClient({ ...cfg, refreshApiKey });
-    await expect(client.broadcast!(["cmd1"])).rejects.toThrow(PythiaHttpError);
+    await expect(client.broadcast!([signedCmd()])).rejects.toThrow(PythiaHttpError);
     expect(refreshApiKey).toHaveBeenCalledTimes(1);
     expect(fetchMock).toHaveBeenCalledTimes(2);
   });
@@ -333,6 +501,26 @@ describe("withPythiaBatching — fetch-backed methods", () => {
     expect(fetchMock).not.toHaveBeenCalled();
   });
 
+  it("(s) broadcast with an invalid leg ttl throws PythiaLegTtlError and never calls fetch", async () => {
+    const fetchMock = vi.fn();
+    vi.stubGlobal("fetch", fetchMock);
+    const client = makeClient();
+    await expect(
+      client.broadcast!([signedCmd({ ttl: "3600" })]),
+    ).rejects.toThrow(PythiaLegTtlError);
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it("(s) appendToBatch with an invalid leg ttl throws PythiaLegTtlError and never calls fetch", async () => {
+    const fetchMock = vi.fn();
+    vi.stubGlobal("fetch", fetchMock);
+    const client = makeClient();
+    await expect(
+      client.appendToBatch!("batch-1", [signedCmd({ ttl: "3600" })]),
+    ).rejects.toThrow(PythiaLegTtlError);
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
   it("openBatch sends POST to /stoachain/batch and resolves {batchId, chainId} parsed from the mocked response", async () => {
     const fetchMock = vi.fn(async () => ({
       ok: true,
@@ -359,7 +547,7 @@ describe("withPythiaBatching — fetch-backed methods", () => {
     }));
     vi.stubGlobal("fetch", fetchMock);
     const client = makeClient({ ...cfg, chunkSize: 1000 });
-    const cmds = Array.from({ length: 2500 }, (_, i) => `cmd-${i}`);
+    const cmds = Array.from({ length: 2500 }, () => signedCmd());
     await client.appendToBatch!("batch-1", cmds);
     expect(fetchMock).toHaveBeenCalledTimes(3);
     for (const call of fetchMock.mock.calls) {
@@ -372,19 +560,131 @@ describe("withPythiaBatching — fetch-backed methods", () => {
   });
 
   it("appendToBatch stops after the first failing chunk (2nd of 3) and never attempts the remaining one", async () => {
+    // A 400 (deterministic, never retried) rather than a 500 — this test's
+    // own point is "the loop stops attempting further chunks", which a 500's
+    // new bounded retry (tested separately below) would otherwise conflate.
     const fetchMock = vi
       .fn()
       .mockResolvedValueOnce({ ok: true, status: 200, json: async () => ({}) })
       .mockResolvedValueOnce({
         ok: false,
-        status: 500,
-        json: async () => ({ error: "boom" }),
+        status: 400,
+        json: async () => ({ code: "pythia_validation", error: "boom" }),
       });
     vi.stubGlobal("fetch", fetchMock);
     const client = makeClient({ ...cfg, chunkSize: 1000 });
-    const cmds = Array.from({ length: 2500 }, (_, i) => `cmd-${i}`);
+    const cmds = Array.from({ length: 2500 }, () => signedCmd());
     await expect(client.appendToBatch!("batch-1", cmds)).rejects.toThrow();
     expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+
+  it("(g) appendToBatch: a chunk that 413s once, then its two halves both succeed — 3 total HTTP calls, no cmd lost or duplicated", async () => {
+    const cmds = Array.from({ length: 4 }, (_, i) => ({ ...signedCmd(), idx: i }));
+    const seenCmds: Array<typeof cmds> = [];
+    const fetchMock = vi.fn(async (_url: string, init: RequestInit) => {
+      const body = JSON.parse(init.body as string) as { cmds: typeof cmds };
+      seenCmds.push(body.cmds);
+      if (body.cmds.length === cmds.length) {
+        return { ok: false, status: 413, json: async () => ({ error: "body too large" }) };
+      }
+      return { ok: true, status: 200, json: async () => ({}) };
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    // chunkSize large enough that all 4 cmds start as ONE chunk.
+    const client = makeClient({ ...cfg, chunkSize: 1000 });
+    await client.appendToBatch!("batch-1", cmds);
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+    const successfulHalves = seenCmds.filter((c) => c.length < cmds.length);
+    expect(successfulHalves).toHaveLength(2);
+    // Halving preserves order (slice(0, mid) then slice(mid)), so the two
+    // successful halves concatenate back to the EXACT original sequence —
+    // no cmd lost or duplicated.
+    expect(successfulHalves.flat()).toEqual(cmds);
+  });
+
+  it("(h) appendToBatch: a chunk of exactly 1 cmd that 413s rethrows the original PythiaHttpError, with no further HTTP call attempted", async () => {
+    const fetchMock = vi.fn(async () => ({
+      ok: false,
+      status: 413,
+      json: async () => ({ error: "body too large" }),
+    }));
+    vi.stubGlobal("fetch", fetchMock);
+    const client = makeClient({ ...cfg, chunkSize: 1000 });
+    try {
+      await client.appendToBatch!("batch-1", [signedCmd()]);
+      expect.unreachable("appendToBatch should have rejected");
+    } catch (err) {
+      expect(err).toBeInstanceOf(PythiaHttpError);
+      expect((err as PythiaHttpError).status).toBe(413);
+    }
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("(i) appendToBatch: a 413'd chunk halves, and one half 413s AGAIN with more than 1 cmd — the halving cascades to quarter-chunks", async () => {
+    const cmds = Array.from({ length: 4 }, (_, i) => ({ ...signedCmd(), idx: i }));
+    const fetchMock = vi.fn(async (_url: string, init: RequestInit) => {
+      const body = JSON.parse(init.body as string) as { cmds: Array<{ idx: number }> };
+      // The full chunk (4) and the first half (idx 0/1) both 413; only
+      // chunks of size 1 — and the already-fine second half (idx 2/3) —
+      // succeed.
+      if (body.cmds.length > 1 && body.cmds[0].idx !== 2) {
+        return { ok: false, status: 413, json: async () => ({ error: "body too large" }) };
+      }
+      return { ok: true, status: 200, json: async () => ({}) };
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    const client = makeClient({ ...cfg, chunkSize: 1000 });
+    await client.appendToBatch!("batch-1", cmds);
+    // full chunk (413) + first half (413) + two quarter-chunks (success) + second half (success) = 5
+    expect(fetchMock).toHaveBeenCalledTimes(5);
+  });
+
+  it("(j) appendToBatch: a chunk whose first 2 attempts reject with a 500 and the 3rd succeeds resolves normally with exactly 3 calls", async () => {
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce({ ok: false, status: 500, json: async () => ({ error: "boom" }) })
+      .mockResolvedValueOnce({ ok: false, status: 500, json: async () => ({ error: "boom" }) })
+      .mockResolvedValueOnce({ ok: true, status: 200, json: async () => ({}) });
+    vi.stubGlobal("fetch", fetchMock);
+    const client = makeClient({ ...cfg, chunkSize: 1000 });
+    await expect(client.appendToBatch!("batch-1", [signedCmd()])).resolves.toBeUndefined();
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+  });
+
+  it("(k) appendToBatch: a chunk that 500s on all 3 attempts propagates the final PythiaHttpError after exactly 3 calls", async () => {
+    const fetchMock = vi.fn(async () => ({
+      ok: false,
+      status: 500,
+      json: async () => ({ error: "boom" }),
+    }));
+    vi.stubGlobal("fetch", fetchMock);
+    const client = makeClient({ ...cfg, chunkSize: 1000 });
+    try {
+      await client.appendToBatch!("batch-1", [signedCmd()]);
+      expect.unreachable("appendToBatch should have rejected");
+    } catch (err) {
+      expect(err).toBeInstanceOf(PythiaHttpError);
+      expect((err as PythiaHttpError).status).toBe(500);
+    }
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+  });
+
+  it("(l) appendToBatch: a chunk that 400s (pythia_validation) is NEVER retried — exactly 1 call, error propagates immediately", async () => {
+    const fetchMock = vi.fn(async () => ({
+      ok: false,
+      status: 400,
+      json: async () => ({ code: "pythia_validation", error: "cmds is required and must be a non-empty array" }),
+    }));
+    vi.stubGlobal("fetch", fetchMock);
+    const client = makeClient({ ...cfg, chunkSize: 1000 });
+    try {
+      await client.appendToBatch!("batch-1", [signedCmd()]);
+      expect.unreachable("appendToBatch should have rejected");
+    } catch (err) {
+      expect(err).toBeInstanceOf(PythiaHttpError);
+      expect((err as PythiaHttpError).status).toBe(400);
+    }
+    expect(fetchMock).toHaveBeenCalledTimes(1);
   });
 
   it("finalizeBatch sends POST to /stoachain/batch/<id>/finalize and resolves {total} parsed from the mocked response", async () => {
