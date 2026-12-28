@@ -57,26 +57,66 @@ export const CHAIN_GAS_PER_SECOND = 2_000_000 / 30;
 export const EVICT_HEAVY_LEG_GAS = 85_000;
 
 /**
- * Pythia's own documented worst-case filler cadence (per
- * docs/work/pythia-batch-routing/design.md, §1/handoff §9): its filler
- * drains custody at one HTTP request per transaction, SEQUENTIALLY, on a
- * 15-second cycle. This is a property of Pythia's own delivery mechanism —
- * not something appending in fewer/larger HTTP calls (batching our own
- * requests TO Pythia) fixes, since Pythia still drains its custody one
- * transaction at a time regardless of how many calls got them into custody.
- * For legCount large enough (true for essentially any nonzero legCount at
- * the existing gas-throughput model's scale), this is the REAL binding
- * delivery-time constraint, not the chain-side mining-throughput estimate
- * below.
+ * Pythia's own published worst-case chain-0 drain rate, at the Ouronet Hub's
+ * step-12 gas profile (docs/work/pythia-ttl-feasibility-floor/design.md,
+ * per Pythia's 2026-12-28 v3.5.0 handoff, §1). REPLACES the earlier
+ * `PYTHIA_DELIVERY_FLOOR_SECONDS_PER_LEG` (15 "seconds per leg", i.e. an
+ * assumed ~0.067 legs/sec) — that constant was sized purely to avoid the
+ * mempool-expiry trap and used a much slower, more conservative throughput
+ * than Pythia's now-published real number, which left this file's own hard
+ * ttl cap (see {@link CHAINWEB_MAX_TTL_SECONDS} below) undershooting
+ * Pythia's OWN v3.5.0 feasibility-check minimum once a fan-out got large
+ * enough — the bug this constant and {@link PYTHIA_FEASIBILITY_SAFETY_FACTOR}
+ * exist to close. In "legs per second" (not "seconds per leg") units
+ * deliberately, matching Pythia's own handoff exactly so this constant is
+ * directly diffable against theirs, not an inverted/rescaled restatement.
+ * A deployment on a different chain or gas profile has a different real
+ * rate, which is why {@link EstimateFanoutTtlOptions.pythiaDrainLegsPerSecond}
+ * makes this injectable per call rather than hardcoding it.
  */
-export const PYTHIA_DELIVERY_FLOOR_SECONDS_PER_LEG = 15;
+export const PYTHIA_DRAIN_LEGS_PER_SECOND = 0.49;
+
+/**
+ * The exact safety margin Pythia's v3.5.0 feasibility check enforces over
+ * raw drain time, per the handoff: a lost leg is not convicted as lost
+ * until 1.5x the projected drain time, and then needs ANOTHER 1.0x drain
+ * to be re-placed and mined — 1.5 + 1.0 = 2.5. Not an independently-chosen
+ * safety factor; it is Pythia's own admission rule, restated here so this
+ * package's required minimum stays derived from (and reproducible against)
+ * the server that actually enforces it, rather than drifting from it.
+ */
+export const PYTHIA_FEASIBILITY_SAFETY_FACTOR = 2.5;
 
 /** Chainweb's own protocol-level ttl ceiling (2 days), in seconds. */
 export const CHAINWEB_MAX_TTL_SECONDS = 2 * 24 * 60 * 60;
 
-/** Kept below {@link CHAINWEB_MAX_TTL_SECONDS} by this margin — never emit
- *  a ttl right at (or over) the hard protocol ceiling. */
-const TTL_SAFETY_MARGIN_SECONDS = 60 * 60;
+/**
+ * Pythia's own required-minimum ttl floor for a same-chain batch of
+ * `legCount` independent legs, in isolation (i.e. assuming this batch is
+ * the ENTIRE undelivered same-chain backlog — Pythia's real v3.5.0
+ * feasibility check runs against the whole backlog, which can be larger;
+ * see design.md's own note on why the handoff's "1,400 legs" prose
+ * doesn't reproduce from batch size alone). `ttl >= ceil((legCount /
+ * drainLegsPerSecond) * safetyFactor)` — reproduces every one of Pythia's
+ * six published worked-table values exactly at the defaults (100 -> 511,
+ * 1,000 -> 5,103, 5,000 -> 25,511, 10,000 -> 51,021, 20,000 -> 102,041,
+ * 25,000 -> 127,552), and the largest single batch any legal ttl can
+ * satisfy (33,868 legs -> 172,796s; one leg more needs 172,802s, past
+ * {@link CHAINWEB_MAX_TTL_SECONDS}). Deliberately UNCLAMPED — the caller
+ * ({@link estimateFanoutTtlSeconds}) applies the one overall ceiling clamp;
+ * exported standalone so it is both independently unit-testable against
+ * Pythia's own published numbers and reusable by a future wave-
+ * orchestration helper that needs to size each wave's own ttl with the
+ * identical formula.
+ */
+export function pythiaFeasibilityFloorSeconds(
+  legCount: number,
+  drainLegsPerSecond: number = PYTHIA_DRAIN_LEGS_PER_SECOND,
+  safetyFactor: number = PYTHIA_FEASIBILITY_SAFETY_FACTOR,
+): number {
+  if (legCount <= 0) return 0;
+  return Math.ceil((legCount / drainLegsPerSecond) * safetyFactor);
+}
 
 export interface EstimateFanoutTtlOptions {
   /** How many independent legs this fan-out submits. */
@@ -94,19 +134,49 @@ export interface EstimateFanoutTtlOptions {
    *  shrinks below, so a small fan-out (or a single-leg step) is
    *  byte-identical to before this function existed. */
   baseTtlSeconds: number;
-  /** Per-leg delivery-time floor (seconds); defaults to
-   *  {@link PYTHIA_DELIVERY_FLOOR_SECONDS_PER_LEG} — Pythia's own
-   *  documented worst-case sequential filler cadence, a property of its
-   *  delivery mechanism rather than the chain-side mining throughput the
-   *  gas-based estimate above models. */
-  secondsPerLegDeliveryFloor?: number;
+  /** Pythia's real worst-case chain drain rate (legs/second); defaults to
+   *  {@link PYTHIA_DRAIN_LEGS_PER_SECOND}. See that constant's own doc for
+   *  why this is injectable rather than hardcoded. */
+  pythiaDrainLegsPerSecond?: number;
+  /** Pythia's own feasibility-check safety multiplier over raw drain time;
+   *  defaults to {@link PYTHIA_FEASIBILITY_SAFETY_FACTOR}. */
+  pythiaFeasibilitySafetyFactor?: number;
 }
 
 /**
- * `ttl >= (legCount * perLegGas) / gasPerSecond * safetyFactor`, floored at
- * `baseTtlSeconds` (never shrinks a step's own configured ttl) and capped
- * at `CHAINWEB_MAX_TTL_SECONDS - TTL_SAFETY_MARGIN_SECONDS` (never emits an
- * invalid/rejectable ttl, however large `legCount` grows).
+ * `ttl >= max((legCount * perLegGas) / gasPerSecond * safetyFactor,
+ * pythiaFeasibilityFloorSeconds(legCount, ...))`, floored at `baseTtlSeconds`
+ * (never shrinks a step's own configured ttl) and capped at exactly
+ * {@link CHAINWEB_MAX_TTL_SECONDS} — never emits an invalid/rejectable ttl,
+ * however large `legCount` grows. The gas-based term models chain-side
+ * mining throughput (relevant even for a leg that never goes through
+ * Pythia at all, e.g. an individual `submit`); the Pythia term models
+ * Pythia's own v3.5.0 feasibility-check minimum for a batch/broadcast-
+ * routed leg. This takes whichever is larger, since both must be satisfied
+ * regardless of which delivery path a leg actually ends up on (that
+ * decision happens later, at submit time, not here at plan time) — but
+ * REVIEW-CONFIRMED NOTE: under the SHIPPED defaults (`EVICT_HEAVY_LEG_GAS`/
+ * `CHAIN_GAS_PER_SECOND`/gas `safetyFactor: 2` vs. Pythia's own
+ * `PYTHIA_DRAIN_LEGS_PER_SECOND`/`PYTHIA_FEASIBILITY_SAFETY_FACTOR`), the
+ * gas term's coefficient (≈2.55 s/leg) is permanently ~49% of the Pythia
+ * term's (≈5.10 s/leg) for every `legCount > 0` — so in TODAY's production
+ * config the Pythia term always wins; the gas term only becomes the live
+ * lever if a deployment overrides `pythiaDrainLegsPerSecond`/
+ * `pythiaFeasibilitySafetyFactor` (or `perLegGas`/`gasPerSecond`) away from
+ * Pythia's own published profile. Kept as a real `max(...)`, not simplified
+ * to "always the Pythia term," specifically so an overridden deployment
+ * still gets the correct answer rather than a value that quietly ignores
+ * its own gas-based override.
+ *
+ * The overall cap is exactly `CHAINWEB_MAX_TTL_SECONDS` (172,800), not a
+ * value below it — Pythia's own v3.5.0 handoff is explicit ("clamp hard at
+ * 172,800 regardless") and its own worked largest-batch example treats
+ * 172,800 itself as legal, matching chainweb's documented expiry predicate
+ * (strictly-greater-than, so a ttl exactly at the ceiling is not itself
+ * invalid). An earlier version of this function clamped one hour below the
+ * ceiling as an undocumented defensive guess, predating that confirmation —
+ * removed rather than kept as a second, unexplained safety factor stacked
+ * on top of Pythia's own already-derived {@link PYTHIA_FEASIBILITY_SAFETY_FACTOR}.
  */
 export function estimateFanoutTtlSeconds(options: EstimateFanoutTtlOptions): number {
   const {
@@ -115,16 +185,18 @@ export function estimateFanoutTtlSeconds(options: EstimateFanoutTtlOptions): num
     gasPerSecond = CHAIN_GAS_PER_SECOND,
     safetyFactor = 2,
     baseTtlSeconds,
-    secondsPerLegDeliveryFloor = PYTHIA_DELIVERY_FLOOR_SECONDS_PER_LEG,
+    pythiaDrainLegsPerSecond = PYTHIA_DRAIN_LEGS_PER_SECOND,
+    pythiaFeasibilitySafetyFactor = PYTHIA_FEASIBILITY_SAFETY_FACTOR,
   } = options;
   if (legCount <= 0) return baseTtlSeconds;
 
   const estimatedMiningSeconds = (legCount * perLegGas) / gasPerSecond;
-  const deliveryFloorSeconds = legCount * secondsPerLegDeliveryFloor;
-  const withMargin = Math.max(
-    Math.ceil(estimatedMiningSeconds * safetyFactor),
-    deliveryFloorSeconds,
+  const pythiaFloorSeconds = pythiaFeasibilityFloorSeconds(
+    legCount,
+    pythiaDrainLegsPerSecond,
+    pythiaFeasibilitySafetyFactor,
   );
-  const floored = Math.max(baseTtlSeconds, withMargin);
-  return Math.min(floored, CHAINWEB_MAX_TTL_SECONDS - TTL_SAFETY_MARGIN_SECONDS);
+  const withFloors = Math.max(Math.ceil(estimatedMiningSeconds * safetyFactor), pythiaFloorSeconds);
+  const floored = Math.max(baseTtlSeconds, withFloors);
+  return Math.min(floored, CHAINWEB_MAX_TTL_SECONDS);
 }
