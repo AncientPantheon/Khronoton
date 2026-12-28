@@ -39,8 +39,9 @@ import { getYieldPool, upsertYield } from "./store/yields.js";
 import { YieldNotFoundError } from "./pure/yields.js";
 import * as executorModule from "./executor.js";
 import * as runAdvanceModule from "./pure/run-advance.js";
-import { CLAIM_LEASE_MS, DEFAULT_SUBMIT_CONCURRENCY, RUN_STEP_DEADLINE_MS } from "./seams.js";
+import { AUTO_GAS_CEILING, CLAIM_LEASE_MS, DEFAULT_SUBMIT_CONCURRENCY, RUN_STEP_DEADLINE_MS } from "./seams.js";
 import type { ChainClient, ChainRuntime, KeyResolver, OnAudit } from "./seams.js";
+import { declareGasLimit } from "./pure/gas-declaration.js";
 
 import {
   advanceInFlightRunsOnce,
@@ -130,6 +131,20 @@ function makePlannedLeg(pactCode: string) {
   };
 }
 
+/** Same shape as {@link makePlannedLeg}, but `autoGasLimit: true` — drives the
+ * Pythia batched-gas-sizing path (docs/work/pythia-simulate-batch-gas/
+ * design.md) when `Config.pythiaSimulateBatchGas` is on and the resolved
+ * client exposes `simulateBatch`. */
+function makeAutoGasLeg(pactCode: string) {
+  return {
+    pactCode,
+    config: { chainId: "0", gasPrice: 0, gasLimit: 1000, autoGasLimit: true, ttl: 600 },
+    payload: {},
+    gasPayer: { type: "gas-station" as const, gasStationSignerKey: PUB_A },
+    signers: [{ publicKey: PUB_A, capabilityMode: "pure" as const, capabilities: "" }],
+  };
+}
+
 // ── mock ChainRuntime (modeled on executor.test.ts's own fixtures) ─────────
 const dirtyRead = vi.fn();
 const submit = vi.fn();
@@ -152,6 +167,15 @@ const getBatchStatus = vi.fn();
 function makePythiaCapableClient(): ChainClient {
   return { dirtyRead, submit, listen, broadcast, openBatch, appendToBatch, finalizeBatch };
 }
+// `ChainClient.preflightRead`/`simulateBatch` — module-level, like every
+// other client method above, backing the Pythia batched-gas-sizing tests
+// (docs/work/pythia-simulate-batch-gas/design.md) below.
+const preflightRead = vi.fn();
+const simulateBatch = vi.fn();
+/** A `ChainClient` exposing the full Pythia batch-delivery surface PLUS the batched gas-simulation surface (`simulateBatch`) and the per-leg AUTO-gas preflight (`preflightRead`) — `hasPythiaSimulateCapability` requires `simulateBatch`; an AUTO-gas leg's per-leg fallback path requires `preflightRead`. */
+function makePythiaSimulateCapableClient(): ChainClient {
+  return { ...makePythiaCapableClient(), preflightRead, simulateBatch };
+}
 let currentClient: ChainClient;
 const createClient = vi.fn((..._a: unknown[]) => currentClient);
 const universalSignTransaction = vi.fn();
@@ -161,9 +185,20 @@ const calculateAutoGasLimit = vi.fn((g: number) => g * 2);
 const anuToStoa = vi.fn((a: number) => a / 1e12);
 const gasMeta = vi.fn(() => ({ creationTime: 1000, gasPrice: 0.001 }));
 
+/** Every `setMeta({ gasLimit, ... })` call across every fake builder this file
+ * creates — reset in `beforeEach` below. Lets the Pythia batched-gas-sizing
+ * tests (cases (m)/(q)) assert on the ACTUAL calibrated gas limit each
+ * AUTO-gas leg's rebuild used, the same way `executor.test.ts`'s own
+ * `builderCalls` tracker does, without needing this file's fixed-hash
+ * `createTransaction()` return value to vary per leg. */
+let setMetaGasLimits: number[] = [];
+
 function makeFakeBuilder() {
   const builder: Record<string, unknown> = {};
-  builder.setMeta = () => builder;
+  builder.setMeta = (meta: { gasLimit: number }) => {
+    setMetaGasLimits.push(meta.gasLimit);
+    return builder;
+  };
   builder.setNetworkId = () => builder;
   builder.addData = () => builder;
   builder.addSigner = () => builder;
@@ -218,6 +253,7 @@ beforeEach(() => {
 
   vi.clearAllMocks();
   executorModule.__clearCeilingCacheForTests();
+  setMetaGasLimits = [];
   currentClient = { dirtyRead, submit, listen };
   universalSignTransaction.mockResolvedValue({ cmd: "{}", hash: "SIGNED-HASH", sigs: [{ sig: "x" }] });
   isSignedTransaction.mockReturnValue(true);
@@ -3022,6 +3058,147 @@ describe(
           }),
         );
       }
+    });
+
+    // The Pythia batched-gas-sizing path (docs/work/pythia-simulate-batch-gas/
+    // design.md) — `Config.pythiaSimulateBatchGas`, gated independently of
+    // Pythia delivery-batch capability (`broadcast`/`openBatch`, already
+    // covered above), switches HOW an AUTO-gas leg's gas is sized before
+    // signing: one `client.simulateBatch` call instead of N sequential
+    // `client.preflightRead` calls. Every case below also exercises the
+    // SAME broadcast delivery path proven above — only the build/sign step
+    // changes.
+    function expectedCalibratedGas(gasUsed: number): number {
+      return declareGasLimit(
+        {
+          simulatedGas: gasUsed,
+          simIncludesSize: true,
+          cmdBytes: Buffer.byteLength("{}", "utf8"), // this file's fake builder's fixed unsigned `tx.cmd`
+          ed25519Signers: 1,
+          ceiling: AUTO_GAS_CEILING,
+        },
+        (g) => calculateAutoGasLimit(g),
+      ).gasLimit;
+    }
+
+    it("(m) pythiaSimulateBatchGas:true with a simulate-capable client and 3 AUTO-gas legs bypasses preflightRead entirely, calls simulateBatch, and all 3 legs end up submitted with distinct calibrated gas limits", async () => {
+      const K = 3;
+      const overrides = Object.fromEntries(
+        Array.from({ length: K }, (_, i) => [i, { definitionJson: JSON.stringify(makeAutoGasLeg(`(leg-${i})`)) }]),
+      );
+      const runId = insertParallelStepWithLegs("rd-test-pythia-simulate-batch-auto-gas", K, overrides);
+      currentClient = makePythiaSimulateCapableClient();
+      const gasValues = [500, 5000, 50000];
+      simulateBatch.mockImplementation(async (_chainId: string, cmds: unknown[]) =>
+        cmds.map((_c, i) => ({ index: i, response: { result: { status: "success" }, gas: gasValues[i] } })),
+      );
+
+      await driveRunOnce(runId, NOW, makeCtx({ config: { pythiaSimulateBatchGas: true } }));
+
+      expect(preflightRead).not.toHaveBeenCalled();
+      expect(simulateBatch).toHaveBeenCalledTimes(1);
+      const legs = listRunLegs(runId, { db });
+      expect(legs).toHaveLength(K);
+      expect(legs.every((l) => l.status === "submitted")).toBe(true);
+
+      // The LAST 3 `setMeta` calls are each leg's CALIBRATED rebuild (the
+      // first build, at the ceiling, happens before gas is known) — distinct
+      // per leg, matching each leg's own distinct simulated gas value.
+      const rebuildGasLimits = setMetaGasLimits.slice(-K);
+      expect(rebuildGasLimits).toEqual(gasValues.map(expectedCalibratedGas));
+      expect(new Set(rebuildGasLimits).size).toBe(K);
+    });
+
+    it("(n) pythiaSimulateBatchGas:true with a batch of ONLY manual-gas legs never calls simulateBatch, and dirtyRead is called per leg exactly as before this topic", async () => {
+      const K = 3;
+      const runId = insertParallelStepWithLegs("rd-test-pythia-simulate-batch-manual-only", K);
+      currentClient = makePythiaSimulateCapableClient();
+
+      await driveRunOnce(runId, NOW, makeCtx({ config: { pythiaSimulateBatchGas: true } }));
+
+      expect(simulateBatch).not.toHaveBeenCalled();
+      expect(dirtyRead).toHaveBeenCalledTimes(K);
+      const legs = listRunLegs(runId, { db });
+      expect(legs.every((l) => l.status === "submitted")).toBe(true);
+    });
+
+    it("(o) pythiaSimulateBatchGas:false (unset) with AUTO-gas legs and a simulate-capable client never calls simulateBatch, falling back to preflightRead per leg exactly as before this topic", async () => {
+      const K = 3;
+      const overrides = Object.fromEntries(
+        Array.from({ length: K }, (_, i) => [i, { definitionJson: JSON.stringify(makeAutoGasLeg(`(leg-${i})`)) }]),
+      );
+      const runId = insertParallelStepWithLegs("rd-test-pythia-simulate-batch-flag-off", K, overrides);
+      currentClient = makePythiaSimulateCapableClient();
+      preflightRead.mockResolvedValue({ result: { status: "success" }, gas: 700 });
+
+      await driveRunOnce(runId, NOW, makeCtx());
+
+      expect(simulateBatch).not.toHaveBeenCalled();
+      expect(preflightRead).toHaveBeenCalledTimes(K);
+      const legs = listRunLegs(runId, { db });
+      expect(legs.every((l) => l.status === "submitted")).toBe(true);
+    });
+
+    it("(p) pythiaSimulateBatchGas:true but client.simulateBatch is absent falls back to preflightRead per leg, identically to the flag being off", async () => {
+      const K = 3;
+      const overrides = Object.fromEntries(
+        Array.from({ length: K }, (_, i) => [i, { definitionJson: JSON.stringify(makeAutoGasLeg(`(leg-${i})`)) }]),
+      );
+      const runId = insertParallelStepWithLegs("rd-test-pythia-simulate-batch-capability-absent", K, overrides);
+      // Pythia-batch-capable (broadcast/openBatch) but NOT simulate-capable —
+      // the capability check must gate the batched path independently of
+      // the config flag.
+      currentClient = { ...makePythiaCapableClient(), preflightRead };
+      preflightRead.mockResolvedValue({ result: { status: "success" }, gas: 700 });
+
+      await driveRunOnce(runId, NOW, makeCtx({ config: { pythiaSimulateBatchGas: true } }));
+
+      expect(simulateBatch).not.toHaveBeenCalled();
+      expect(preflightRead).toHaveBeenCalledTimes(K);
+      const legs = listRunLegs(runId, { db });
+      expect(legs.every((l) => l.status === "submitted")).toBe(true);
+    });
+
+    it("(q) one leg in an otherwise-AUTO-gas batch fails its simulate result, releasing and auditing ONLY that leg's claim while its siblings still end up submitted", async () => {
+      const K = 3;
+      const overrides = Object.fromEntries(
+        Array.from({ length: K }, (_, i) => [i, { definitionJson: JSON.stringify(makeAutoGasLeg(`(leg-${i})`)) }]),
+      );
+      const runId = insertParallelStepWithLegs("rd-test-pythia-simulate-batch-partial-failure", K, overrides);
+      currentClient = makePythiaSimulateCapableClient();
+      // The failed leg self-heals via the SAME call's single-leg retry below
+      // (batch.length === 1 at that point falls back to the per-leg
+      // `preflightRead` path, not `simulateBatch` — see case (a)'s own
+      // capability-gate precedent) — mocked so that retry succeeds too.
+      preflightRead.mockResolvedValue({ result: { status: "success" }, gas: 700 });
+      simulateBatch.mockImplementation(async (_chainId: string, cmds: unknown[]) =>
+        cmds.map((_c, i) =>
+          i === 1
+            ? { index: i, response: { result: { status: "failure", error: { message: "simulated failure" } } } }
+            : { index: i, response: { result: { status: "success" }, gas: 700 } },
+        ),
+      );
+      const onAudit = vi.fn();
+      const legsBefore = listRunLegs(runId, { db }).sort((a, b) => a.leg_index - b.leg_index);
+
+      await driveRunOnce(runId, NOW, makeCtx({ onAudit, config: { pythiaSimulateBatchGas: true } }));
+
+      expect(onAudit).toHaveBeenCalledWith(
+        expect.objectContaining({
+          action: "codex_cronoton_run_leg.submit_failed",
+          result: "failure",
+          targetKind: "codex_cronoton_run_leg",
+          targetId: legsBefore[1].id,
+        }),
+      );
+      const legsAfter = listRunLegs(runId, { db }).sort((a, b) => a.leg_index - b.leg_index);
+      // The failed leg's claim was released, and — since it's now the only
+      // remaining pending leg — driveRunOnce's own outer loop self-heals it
+      // within this SAME call via the single-leg submit path (preflightRead,
+      // not simulateBatch, since batch.length === 1 at that point).
+      expect(legsAfter.every((l) => l.status === "submitted")).toBe(true);
+      expect(legsAfter[0].id).toBe(legsBefore[0].id);
+      expect(legsAfter[2].id).toBe(legsBefore[2].id);
     });
   },
 );

@@ -4,6 +4,54 @@ All notable changes to `@ancientpantheon/khronoton-core`.
 
 The engine's pre-extraction history lives in the AncientHoldings hub, whose inline scheduler ("Cronoton") this package extracts and generalises.
 
+## 0.37.4 — 2026-12-29
+
+**PATCH — non-blocking, opt-in.** Wires Pythia's `POST /stoachain/simulate-batch` (v3.5.1) into the
+live transaction-delivery build loop, per a handoff from the Ancient Holdings Hub measuring
+~4.4-4.6 s/leg spent on sequential, per-leg `preflightRead` AUTO-gas sizing — a 251-leg evict step
+spent ~19 minutes building before its single delivery call ever fired. Full design:
+`docs/work/pythia-simulate-batch-gas/design.md`.
+
+**New seam method.** `ChainClient.simulateBatch?(chainId, cmds)` on `withPythiaBatching`, built on
+the existing `pythiaRequest` helper (inherits `x-pythia-key` + 401 self-heal for free, same as
+`broadcast`/`appendToBatch`). Chunks at 250 cmds/request (Pythia's real hard cap — confirmed against
+their own route source, not just the handoff's paraphrase) and the shared 4 MiB body ceiling, new
+`PythiaConfig.simulateChunkSize`/`simulateConcurrency` fields. Unlike `appendToBatch`'s deliberately
+sequential chunk dispatch (state/ordering-dependent), `simulate-batch` is a stateless read, so chunks
+dispatch CONCURRENTLY via the existing `runWithBoundedConcurrency` pool (from the 0.35.0
+bounded-concurrent-submission topic), with a sibling to `appendChunkWithRetry`'s 413-halving/
+5xx-retry semantics reused unchanged for `appendToBatch` itself.
+
+**The one correctness-critical branch.** A failed Pact `/local` has historically reported its entire
+declared gas ceiling as "consumed" rather than the trivial amount actually spent — trusting that
+figure once caused a real ~33,000-token over-mint elsewhere in this ecosystem. Gas is adopted ONLY
+when `results[i].response.result.status === "success"`; every other outcome (dial error, missing
+response, non-success status) fails that ONE leg alone — never blocks its siblings, never adopts a
+bogus figure. New `buildAndSignBatchForDelivery` (`executor.ts`) implements this for AUTO-gas legs
+only (manual-gas legs keep their existing untouched `dirtyRead` correctness check), grouped by
+chainId, rebuilding + re-signing via the EXACT existing `calibrateAutoGas`/`buildTransaction`/
+`signTransaction` sequence once real gas is adopted.
+
+**Gate.** New `Config.pythiaSimulateBatchGas?: boolean` (default off) — deliberately independent of
+capability detection (`hasPythiaSimulateCapability`, mirroring the existing
+`hasPythiaBatchCapability`), so a host can disable JUST this path via a config flip, instantly,
+without touching its `withPythiaBatching` wiring or its version pin, per the Hub's own explicit ask.
+Wired into `submitBatchViaPythia` (`runs-driver.ts`): used only when the flag is on AND the client is
+simulate-capable AND the claimed batch has at least one AUTO-gas leg; otherwise byte-identical to the
+pre-existing per-leg `buildAndSignForDelivery` loop — proved by a dedicated regression test asserting
+`client.preflightRead` WAS called and `client.simulateBatch` was NOT when the flag is off, not merely
+that the flag-on path also works.
+
+**Reviewed via nectar**, specifically tasked with trying to construct a scenario where a bogus gas
+figure could still be adopted, tracing the chunk-to-global index remapping across concurrently
+dispatched and 413-halved sub-chunks, and confirming the flag-off path's zero-behavior-change claim
+end-to-end rather than trusting it. Found one MEDIUM test-coverage gap (the case where a
+`simulateBatch` result simply omits an index, rather than returning an explicit `{index,error}` entry,
+was untested) — closed with a new test, proved non-vacuous via revert-and-reproduce. One LOW/
+informational note (the new path is intentionally stricter about non-`"success"` statuses than the
+old single-leg path, by design, not a regression) — no fix needed. **1926 specs pass** (118 files, run
+twice for stability), clean `tsc`/build.
+
 ## 0.37.3 — 2026-12-28
 
 **PATCH — non-blocking.** Ships the other five asks from Pythia's v3.5.0 "sizing, chunking and TTL must be derived, not constants" handoff (0.37.2 already shipped the one blocking ask, the TTL feasibility floor). Full design: `docs/work/pythia-chunking-sizing-v2/design.md`.

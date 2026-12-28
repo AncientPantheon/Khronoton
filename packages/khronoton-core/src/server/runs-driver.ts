@@ -78,7 +78,16 @@ import { listStepsForCronoton, type CodexCronotonStepRow } from "./store/steps.j
 import { LegNotSubmittedError, RunLegAlreadyExistsError } from "./store/errors.js";
 import { stepRowToDefinition } from "./store/mappers.js";
 import { getYieldPool, upsertYield } from "./store/yields.js";
-import { buildAndSignForDelivery, executeCodexTransaction, hasPythiaBatchCapability } from "./executor.js";
+import {
+  buildAndSignForDelivery,
+  buildAndSignBatchForDelivery,
+  executeCodexTransaction,
+  hasPythiaBatchCapability,
+  hasPythiaSimulateCapability,
+  type BuildAndSignFailure,
+  type BuildAndSignResult,
+  type ExecutorCtx,
+} from "./executor.js";
 import { resolvePlannerFor, normalizePlannerResult } from "./planners/registry.js";
 import { resolveSingleStepPayload } from "./pure/yields.js";
 import { advanceRun, type LegState, type RunAction, type RunPolicy, type RunState } from "./pure/run-advance.js";
@@ -899,6 +908,14 @@ async function submitBatchViaPythia(
       detail: { runId: run.id, stepIndex: run.step_index, legIndex, error },
     });
 
+  const executorCtx: ExecutorCtx = { runtime: ctx.runtime, resolver: ctx.resolver, config: ctx.config };
+
+  // PASS 1 — claim + parse every leg in this batch. A leg that loses its
+  // claim race, or whose stored definition fails to parse, is released and
+  // audited immediately, exactly as before — only a successfully-claimed-
+  // and-parsed leg survives into `claimed`, which PASS 2 below then builds
+  // and signs (either per-leg or batched, depending on `useBatchedSim`).
+  const claimed: Array<{ leg: CodexCronotonRunLegRow; definition: CodexTxDefinition }> = [];
   for (const action of batch) {
     const leg = stepLegs.find((l) => l.leg_index === action.legIndex);
     if (!leg) continue; // defensive — mirrors handleSubmitLeg's own not_found guard
@@ -906,33 +923,75 @@ async function submitBatchViaPythia(
 
     try {
       const definition = parseLegDefinition(leg.definition_json);
-      const built = await buildAndSignForDelivery(definition, {
-        runtime: ctx.runtime,
-        resolver: ctx.resolver,
-        config: ctx.config,
-      });
-      if (!built.ok || !built.requestKey) {
-        releaseLegClaim(leg.id, claimedAt, { db: ctx.db });
-        await auditSubmitFailed(
-          leg.id,
-          leg.leg_index,
-          !built.ok ? built.error : "buildAndSignForDelivery did not derive a request key",
-        );
-        continue;
-      }
-      survivors.push({
-        legId: leg.id,
-        legIndex: leg.leg_index,
-        cmd: built.signed,
-        requestKey: built.requestKey,
-        chainId: built.chainId,
-        client: built.client,
-        referenceTag: leg.reference_tag,
-      });
+      claimed.push({ leg, definition });
     } catch (err) {
       releaseLegClaim(leg.id, claimedAt, { db: ctx.db });
       await auditSubmitFailed(leg.id, leg.leg_index, err instanceof Error ? err.message : String(err));
     }
+  }
+
+  // Batched-gas-sizing path (docs/work/pythia-simulate-batch-gas/design.md):
+  // only reachable when the flag is explicitly on, the claimed batch has at
+  // least one AUTO-gas leg, and the resolved client is simulate-capable.
+  // Guarded against an empty `claimed` array (every leg lost its claim race)
+  // so the capability check below never runs against an undefined index.
+  const useBatchedSim =
+    claimed.length > 0 &&
+    (ctx.config?.pythiaSimulateBatchGas ?? false) &&
+    claimed.some((c) => c.definition.config.autoGasLimit) &&
+    (await hasPythiaSimulateCapability(executorCtx, claimed[0]!.definition.config.chainId));
+
+  // PASS 2 — build + sign every claimed leg, either via ONE batched
+  // `buildAndSignBatchForDelivery` call (flag on AND capable AND at least
+  // one AUTO-gas leg present) or via today's unchanged per-leg
+  // `buildAndSignForDelivery` loop (the literal pre-existing sequential
+  // loop, just now building an outcome array instead of acting on each
+  // result inline). Either branch produces one outcome per `claimed` entry,
+  // in the same order, which the SAME per-leg step below then turns into a
+  // released+audited failure or a pushed `survivor` — not duplicated
+  // between the two branches.
+  let built: Array<BuildAndSignResult | BuildAndSignFailure>;
+  if (useBatchedSim) {
+    built = await buildAndSignBatchForDelivery(
+      claimed.map((c) => c.definition),
+      executorCtx,
+    );
+  } else {
+    built = [];
+    for (const { definition } of claimed) {
+      try {
+        built.push(await buildAndSignForDelivery(definition, executorCtx));
+      } catch (err) {
+        built.push({
+          ok: false,
+          chainId: definition.config.chainId,
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
+    }
+  }
+
+  for (let i = 0; i < claimed.length; i++) {
+    const { leg } = claimed[i];
+    const outcome = built[i];
+    if (!outcome.ok || !outcome.requestKey) {
+      releaseLegClaim(leg.id, claimedAt, { db: ctx.db });
+      await auditSubmitFailed(
+        leg.id,
+        leg.leg_index,
+        !outcome.ok ? outcome.error : "buildAndSignForDelivery did not derive a request key",
+      );
+      continue;
+    }
+    survivors.push({
+      legId: leg.id,
+      legIndex: leg.leg_index,
+      cmd: outcome.signed,
+      requestKey: outcome.requestKey,
+      chainId: outcome.chainId,
+      client: outcome.client,
+      referenceTag: leg.reference_tag,
+    });
   }
 
   if (survivors.length === 0) return false; // every claim already released above — nothing to deliver

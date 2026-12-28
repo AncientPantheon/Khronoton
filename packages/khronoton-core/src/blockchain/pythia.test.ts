@@ -735,3 +735,242 @@ describe("withPythiaBatching — fetch-backed methods", () => {
     expect(result).toEqual(mockStatus);
   });
 });
+
+describe("simulateBatch", () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  function makeClient(overrideCfg: PythiaConfig = cfg) {
+    const runtime = stubRuntime(() => ({}));
+    return withPythiaBatching(runtime, overrideCfg).createClient(
+      "https://node.example/chainweb/0.0/mainnet01/chain/0/pact",
+    );
+  }
+
+  // (a) a single chunk of 3 cmds, all three succeed with a "success" status
+  // and distinct .gas values — this is the baseline happy path: the
+  // simulateBatch call must post all 3 cmds in one request and hand back
+  // their results in the SAME order as the input, each carrying its own
+  // mocked gas figure (not one shared/duplicated value).
+  it("(a) a single chunk of 3 cmds all succeeding returns 3 entries, in order, each with its own .response.gas", async () => {
+    const cmds = [signedCmd(), signedCmd(), signedCmd()];
+    const mockResults = [
+      { index: 0, response: { result: { status: "success" }, gas: 100 } },
+      { index: 1, response: { result: { status: "success" }, gas: 200 } },
+      { index: 2, response: { result: { status: "success" }, gas: 300 } },
+    ];
+    const fetchMock = vi.fn(async () => ({
+      ok: true,
+      status: 200,
+      json: async () => ({ results: mockResults }),
+    }));
+    vi.stubGlobal("fetch", fetchMock);
+    const client = makeClient();
+    const result = await client.simulateBatch!("0", cmds);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    const [url, init] = fetchMock.mock.calls[0] as unknown as [string, RequestInit & { headers: Record<string, string> }];
+    expect(url).toBe(`${cfg.baseUrl}/stoachain/simulate-batch`);
+    expect(init.method).toBe("POST");
+    expect(init.headers["x-pythia-key"]).toBe(cfg.apiKey);
+    expect(JSON.parse(init.body as string)).toEqual({ chainId: "0", cmds });
+    expect(result).toHaveLength(3);
+    expect(result[0].response?.gas).toBe(100);
+    expect(result[1].response?.gas).toBe(200);
+    expect(result[2].response?.gas).toBe(300);
+  });
+
+  // (b) this function must NOT filter/interpret success — a raw "failure"
+  // status on one index is still returned as-is so a later caller (T3) can
+  // decide what to do with it; proves simulateBatch doesn't silently drop or
+  // reshape a non-success result.
+  it("(b) a cmd reporting response.result.status === 'failure' is returned as-is, unaffected siblings included", async () => {
+    const cmds = [signedCmd(), signedCmd(), signedCmd()];
+    const mockResults = [
+      { index: 0, response: { result: { status: "success" }, gas: 100 } },
+      { index: 1, response: { result: { status: "failure", error: { message: "boom" } } } },
+      { index: 2, response: { result: { status: "success" }, gas: 300 } },
+    ];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => ({ ok: true, status: 200, json: async () => ({ results: mockResults }) })),
+    );
+    const client = makeClient();
+    const result = await client.simulateBatch!("0", cmds);
+    expect(result[1].response?.result.status).toBe("failure");
+    expect(result[1].response?.result.error?.message).toBe("boom");
+    expect(result[0].response?.gas).toBe(100);
+    expect(result[2].response?.gas).toBe(300);
+  });
+
+  // (c) a per-command dial failure has NO .response at all, just an .error —
+  // proves this shape is passed through distinctly from a present-but-failed
+  // response (case b), since a later caller must tell the two apart.
+  it("(c) a cmd that dial-failed comes back with .error set and no .response key, siblings unaffected", async () => {
+    const cmds = [signedCmd(), signedCmd(), signedCmd()];
+    const mockResults = [
+      { index: 0, response: { result: { status: "success" }, gas: 100 } },
+      { index: 1, error: "node dial timed out" },
+      { index: 2, response: { result: { status: "success" }, gas: 300 } },
+    ];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => ({ ok: true, status: 200, json: async () => ({ results: mockResults }) })),
+    );
+    const client = makeClient();
+    const result = await client.simulateBatch!("0", cmds);
+    expect(result[1].error).toBe("node dial timed out");
+    expect(result[1].response).toBeUndefined();
+    expect(result[0].response?.gas).toBe(100);
+    expect(result[2].response?.gas).toBe(300);
+  });
+
+  // (d) more than simulateChunkSize cmds split into multiple requests, and
+  // each chunk's LOCAL 0-based index must be re-indexed back to a GLOBAL
+  // index into the original cmds array — this is the one invariant that
+  // would silently corrupt caller bookkeeping (T3 reads results by global
+  // index) if the re-indexing offset were wrong or omitted.
+  it("(d) cmds exceeding simulateChunkSize split into two requests, re-indexed to GLOBAL indices", async () => {
+    const cmds = [signedCmd(), signedCmd(), signedCmd()];
+    const seenBodies: Array<{ chainId: string; cmds: unknown[] }> = [];
+    const fetchMock = vi.fn(async (_url: string, init: RequestInit) => {
+      const body = JSON.parse(init.body as string) as { chainId: string; cmds: unknown[] };
+      seenBodies.push(body);
+      // Each chunk reports LOCAL (0-based within that chunk) indices.
+      const results = body.cmds.map((_, i) => ({
+        index: i,
+        response: { result: { status: "success" }, gas: 100 * (seenBodies.length * 10 + i) },
+      }));
+      return { ok: true, status: 200, json: async () => ({ results }) };
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    const client = makeClient({ ...cfg, simulateChunkSize: 2 });
+    const result = await client.simulateBatch!("0", cmds);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(seenBodies[0].cmds).toEqual([cmds[0], cmds[1]]);
+    expect(seenBodies[1].cmds).toEqual([cmds[2]]);
+    expect(result).toHaveLength(3);
+    expect(result.map((r) => r.index)).toEqual([0, 1, 2]);
+  });
+
+  // (e) chunks dispatch CONCURRENTLY, not sequentially — unlike appendToBatch's
+  // deliberate ordering, simulate-batch is stateless, so a slow first chunk
+  // must never block a faster second chunk's request from going out. If this
+  // regressed to sequential dispatch, chunk 2's fetch would never be called
+  // until chunk 1's promise resolves, which this test would catch.
+  it("(e) chunk 2's request is sent without waiting for chunk 1 to resolve", async () => {
+    const cmds = [signedCmd(), signedCmd(), signedCmd()];
+    let resolveChunk1: (() => void) | undefined;
+    const chunk1Gate = new Promise<void>((resolve) => {
+      resolveChunk1 = resolve;
+    });
+    const fetchMock = vi.fn(async (_url: string, init: RequestInit) => {
+      const body = JSON.parse(init.body as string) as { cmds: unknown[] };
+      if (body.cmds.length === 2) {
+        await chunk1Gate;
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({ results: body.cmds.map((_, i) => ({ index: i, response: { result: { status: "success" }, gas: 1 } })) }),
+        };
+      }
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({ results: body.cmds.map((_, i) => ({ index: i, response: { result: { status: "success" }, gas: 2 } })) }),
+      };
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    const client = makeClient({ ...cfg, simulateChunkSize: 2 });
+    const resultPromise = client.simulateBatch!("0", cmds);
+    // Give both chunk dispatches a microtask turn to fire before chunk 1 unblocks.
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    resolveChunk1!();
+    await resultPromise;
+  });
+
+  // (f) a chunk that 413s once then succeeds on the halved retry — proves
+  // simulateBatch reuses the exact halve-on-413 semantics appendToBatch
+  // already has, with no cmd lost or duplicated across the halves.
+  it("(f) a chunk that 413s once then succeeds on the halved retry: exact call count, no cmd lost/duplicated", async () => {
+    const cmds = Array.from({ length: 4 }, (_, i) => ({ ...signedCmd(), idx: i }));
+    const seenCmds: Array<typeof cmds> = [];
+    const fetchMock = vi.fn(async (_url: string, init: RequestInit) => {
+      const body = JSON.parse(init.body as string) as { cmds: typeof cmds };
+      seenCmds.push(body.cmds);
+      if (body.cmds.length === cmds.length) {
+        return { ok: false, status: 413, json: async () => ({ error: "body too large" }) };
+      }
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          results: body.cmds.map((_, i) => ({ index: i, response: { result: { status: "success" }, gas: 1 } })),
+        }),
+      };
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    const client = makeClient({ ...cfg, simulateChunkSize: 1000 });
+    const result = await client.simulateBatch!("0", cmds);
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+    const successfulHalves = seenCmds.filter((c) => c.length < cmds.length);
+    expect(successfulHalves).toHaveLength(2);
+    expect(successfulHalves.flat()).toEqual(cmds);
+    expect(result).toHaveLength(4);
+    expect(result.map((r) => r.index)).toEqual([0, 1, 2, 3]);
+  });
+
+  // (g) simulateBatch is gated by x-pythia-key and self-heals on the
+  // documented 401 body exactly like broadcast/appendToBatch — proves the
+  // shared pythiaRequest plumbing was actually reused rather than a
+  // hand-rolled fetch bypassing that behavior.
+  it("(g) retries exactly once on the self-healable 401 body, using refreshApiKey's returned key, and succeeds", async () => {
+    const refreshApiKey = vi.fn(async () => "fresh-key");
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce({
+        ok: false,
+        status: 401,
+        json: async () => ({ error: "invalid or expired connector key" }),
+        clone() {
+          return this;
+        },
+      })
+      .mockResolvedValueOnce({
+        ok: true,
+        status: 200,
+        json: async () => ({ results: [{ index: 0, response: { result: { status: "success" }, gas: 1 } }] }),
+      });
+    vi.stubGlobal("fetch", fetchMock);
+    const client = makeClient({ ...cfg, refreshApiKey });
+    const result = await client.simulateBatch!("0", [signedCmd()]);
+    expect(result[0].response?.gas).toBe(1);
+    expect(refreshApiKey).toHaveBeenCalledTimes(1);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    const secondCallHeaders = (fetchMock.mock.calls[1] as unknown as [string, { headers: Record<string, string> }])[1]
+      .headers;
+    expect(secondCallHeaders["x-pythia-key"]).toBe("fresh-key");
+  });
+
+  // (h) simulateBatch does NOT call validateReferenceTags/validateLegTtl — a
+  // cmd whose meta.ttl would fail validateLegTtl is sent through unmodified
+  // rather than throwing, proving the two validators (which validate a
+  // SIGNED delivery envelope's contract) are genuinely not invoked on this
+  // pre-signature gas-probe path.
+  it("(h) does not call validateLegTtl — a cmd with meta.ttl as a string is sent through unmodified, not thrown", async () => {
+    const cmds = [signedCmd({ ttl: "3600" })];
+    const fetchMock = vi.fn(async () => ({
+      ok: true,
+      status: 200,
+      json: async () => ({ results: [{ index: 0, response: { result: { status: "success" }, gas: 1 } }] }),
+    }));
+    vi.stubGlobal("fetch", fetchMock);
+    const client = makeClient();
+    await expect(client.simulateBatch!("0", cmds)).resolves.toHaveLength(1);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    const [, init] = fetchMock.mock.calls[0] as unknown as [string, RequestInit & { headers: Record<string, string> }];
+    expect(JSON.parse(init.body as string).cmds).toEqual(cmds);
+  });
+});

@@ -199,6 +199,25 @@ export interface ChainClient {
    * a stale/zeroed status that looks like "still in progress".
    */
   getBatchStatus?(batchId: string): Promise<PythiaBatchStatus>;
+  /**
+   * Batch up to 250 `/local` gas simulations server-side in one call —
+   * `POST /stoachain/simulate-batch` (Pythia v3.5.1). A present `.response`
+   * at a given index is structurally the SAME shape as this file's own
+   * {@link DirtyReadResult} (byte-for-byte the raw node `/local` JSON) — no
+   * new result type needed, cast directly. An `.error` (or an absent
+   * `.response`) at a given index means that ONE command's simulation dial
+   * failed and carries no usable gas figure: the caller must never adopt a
+   * gas reading from an index lacking a `.response` whose
+   * `.result.status === "success"`. Same no-silent-degradation rule as
+   * `broadcast`/`appendToBatch`: the METHOD itself throws on a non-2xx
+   * response or network failure at the Pythia-request level; a per-command
+   * dial failure inside an otherwise-200 response is a normal, expected
+   * result entry, not a thrown error.
+   */
+  simulateBatch?(
+    chainId: string,
+    cmds: Array<{ cmd: string; hash: string; sigs?: unknown[] }>,
+  ): Promise<Array<{ index: number; response?: DirtyReadResult; error?: string }>>;
   submit(tx: unknown): Promise<{ requestKey: string }>;
   listen(desc: unknown): Promise<ListenResult>;
 }
@@ -433,6 +452,15 @@ export interface Config {
   pythiaBroadcastMaxLegs?: number;
   /** See {@link PYTHIA_MAX_BATCH_ITEMS}. */
   pythiaMaxBatchItems?: number;
+  /**
+   * An explicit, independent kill switch for the batched-gas-sizing build
+   * path (see docs/work/pythia-simulate-batch-gas/design.md's "Gate"
+   * section). Default falsy/off. Deliberately separate from capability
+   * detection (`typeof client.simulateBatch === "function"`), so a host can
+   * disable JUST this path via a config flip without touching its
+   * `withPythiaBatching` wiring or its version pin.
+   */
+  pythiaSimulateBatchGas?: boolean;
 }
 
 /** Default tick cadence (30s) — {@link Config.tickIntervalMs}. */

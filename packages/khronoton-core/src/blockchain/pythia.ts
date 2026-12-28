@@ -15,10 +15,12 @@
 import type {
   ChainClient,
   ChainRuntime,
+  DirtyReadResult,
   PythiaBatchStatus,
   PythiaBroadcastResult,
 } from "../server/index.js";
 import { CHAINWEB_MAX_TTL_SECONDS } from "../server/pure/fanout-ttl.js";
+import { runWithBoundedConcurrency } from "../server/pure/bounded-concurrency.js";
 
 /**
  * Thrown by {@link validateReferenceTags} when a supplied `referenceTags`
@@ -298,6 +300,19 @@ export interface PythiaConfig {
   /** Default `4 * 1024 * 1024` — half of Pythia's 8 MiB `/append` ceiling,
    *  per the v3.5.0 handoff. */
   maxChunkBytes?: number;
+  /** Default `250` — Pythia's real hard per-request cap for
+   *  `/stoachain/simulate-batch` specifically (`MAX_SIMULATE_CMDS` in
+   *  Pythia's own route source), distinct from `chunkSize`'s own default of
+   *  1000, which bounds a DIFFERENT route (`/stoachain/batch/<id>/append`).
+   *  `maxChunkBytes` above is SHARED with this route too — Pythia's body
+   *  ceiling for `simulate-batch` is the same 4 MiB, so there is no separate
+   *  byte-budget field for it. */
+  simulateChunkSize?: number;
+  /** How many `simulate-batch` chunk requests `simulateBatch` dispatches at
+   *  once via `runWithBoundedConcurrency`. Default `4` — kept modest because
+   *  each request can itself be up to 4 MiB and Pythia already fans each one
+   *  out to up to 16 concurrent node dials server-side. */
+  simulateConcurrency?: number;
   refreshApiKey?: () => Promise<string>;
 }
 
@@ -473,6 +488,66 @@ async function appendChunkWithRetry(chunk: AppendChunk, send: (chunk: AppendChun
   }
 }
 
+/** One `simulateBatch` chunk, as sent in a single POST body — unlike {@link AppendChunk}, there is no `referenceTags` concept here (a simulate-batch cmd is a pre-signature gas probe, not a tagged delivery). */
+interface SimulateChunk {
+  cmds: unknown[];
+}
+
+/** One `simulateBatch` result entry, as returned by Pythia per-command. */
+type SimulateResultEntry = { index: number; response?: DirtyReadResult; error?: string };
+
+/**
+ * Returns a shallow copy of `entries` with every `.index` shifted by
+ * `offset` — used to re-base a sub-chunk's LOCAL (0-based) result indices
+ * back into its parent's own local index space (after a 413-halving split)
+ * or into the GLOBAL `cmds` index space (after `simulateBatch`'s own
+ * top-level chunking), without mutating the original entries.
+ */
+function offsetIndices(entries: SimulateResultEntry[], offset: number): SimulateResultEntry[] {
+  return entries.map((entry) => ({ ...entry, index: entry.index + offset }));
+}
+
+/**
+ * The `simulateBatch` sibling to {@link appendChunkWithRetry}: same exact
+ * halve-on-413 recursion and bounded 5xx/network retry (same
+ * {@link APPEND_CHUNK_MAX_ATTEMPTS}/{@link APPEND_CHUNK_RETRY_DELAY_MS}, same
+ * "a chunk of 1 cmd that still 413s rethrows the original `PythiaHttpError`
+ * unchanged" terminal case), differing only in that `send` returns this
+ * chunk's slice of simulate results (rather than `void`) — which must be
+ * returned, not discarded, and re-indexed back to this chunk's OWN local
+ * index space when a 413 split merges two halves' responses back together
+ * (each half's HTTP response reports indices local to ITS OWN request).
+ */
+async function simulateChunkWithRetry(
+  chunk: SimulateChunk,
+  send: (chunk: SimulateChunk) => Promise<SimulateResultEntry[]>,
+): Promise<SimulateResultEntry[]> {
+  let attempt = 0;
+  for (;;) {
+    attempt++;
+    try {
+      return await send(chunk);
+    } catch (err) {
+      if (!(err instanceof PythiaHttpError)) throw err;
+
+      if (err.status === 413) {
+        if (chunk.cmds.length <= 1) throw err;
+        const mid = Math.ceil(chunk.cmds.length / 2);
+        const first: SimulateChunk = { cmds: chunk.cmds.slice(0, mid) };
+        const second: SimulateChunk = { cmds: chunk.cmds.slice(mid) };
+        // Sequential, not Promise.all: never attempt both halves concurrently.
+        const firstResults = await simulateChunkWithRetry(first, send);
+        const secondResults = await simulateChunkWithRetry(second, send);
+        return [...firstResults, ...offsetIndices(secondResults, mid)];
+      }
+
+      const isRetryableFailure = err.status >= 500 || err.status === 0;
+      if (!isRetryableFailure || attempt >= APPEND_CHUNK_MAX_ATTEMPTS) throw err;
+      await delay(APPEND_CHUNK_RETRY_DELAY_MS);
+    }
+  }
+}
+
 /**
  * Wraps any existing `ChainRuntime` (typically `createStoachainRuntime`'s
  * output) so every client it hands out also speaks Pythia's `broadcast`/
@@ -582,6 +657,51 @@ export function withPythiaBatching(
             config,
             keyHolder,
           )) as PythiaBatchStatus;
+        },
+        simulateBatch: async (chainId, cmds) => {
+          // Deliberately NOT validateReferenceTags/validateLegTtl here: those
+          // validate a SIGNED delivery envelope's referenceTags/meta.ttl —
+          // simulate-batch's cmds are pre-signature gas probes with no
+          // referenceTags concept and a meta.ttl that may still be a
+          // sentinel/unsized value at this stage.
+          const chunks = chunkPairs(cmds, undefined, {
+            chunkSize: config.simulateChunkSize ?? 250,
+            maxChunkBytes: config.maxChunkBytes ?? 4 * 1024 * 1024,
+            measureBytes: (cmd) => new TextEncoder().encode(JSON.stringify(cmd)).length,
+          });
+          // Running offset of each chunk's first cmd into the original cmds
+          // array — mirrors appendToBatch's own chunkStart-offset bookkeeping
+          // for referenceTags slicing, applied here to result indices.
+          let runningOffset = 0;
+          const chunkOffsets: number[] = [];
+          for (const chunk of chunks) {
+            chunkOffsets.push(runningOffset);
+            runningOffset += chunk.cmds.length;
+          }
+          const send = async (chunk: SimulateChunk): Promise<SimulateResultEntry[]> => {
+            const body = { chainId, cmds: chunk.cmds };
+            const responseBody = await pythiaRequest(
+              "POST",
+              `${config.baseUrl}/stoachain/simulate-batch`,
+              body,
+              "simulateBatch",
+              config,
+              keyHolder,
+            );
+            return (responseBody as { results: SimulateResultEntry[] }).results;
+          };
+          // Concurrent, not sequential like appendToBatch: there is no
+          // append-order/server-side-state dependency for a stateless
+          // simulate call.
+          const perChunkResults = await runWithBoundedConcurrency(
+            chunks,
+            Math.max(1, config.simulateConcurrency ?? 4),
+            (chunk, i) =>
+              simulateChunkWithRetry({ cmds: chunk.cmds }, send).then((results) =>
+                offsetIndices(results, chunkOffsets[i]),
+              ),
+          );
+          return perChunkResults.flat();
         },
       };
     },

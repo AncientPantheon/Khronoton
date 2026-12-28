@@ -16,7 +16,9 @@ import {
   executeCodexTransaction,
   dirtyReadPlan,
   buildAndSignForDelivery,
+  buildAndSignBatchForDelivery,
   hasPythiaBatchCapability,
+  hasPythiaSimulateCapability,
   __clearCeilingCacheForTests,
 } from "./executor.js";
 import type { ExecutorCtx } from "./executor.js";
@@ -1576,6 +1578,277 @@ describe("hasPythiaBatchCapability", () => {
     } as unknown as ReturnType<typeof createClient>);
 
     const result = await hasPythiaBatchCapability(ctx, "0");
+
+    expect(result).toBe(false);
+  });
+});
+
+// ── pythia-simulate-batch-gas: batched AUTO-gas build/sign + capability ────
+// `buildAndSignBatchForDelivery` is a drop-in replacement for calling
+// `buildAndSignForDelivery` once per definition: manual-gas definitions go
+// through that EXACT existing per-leg path unchanged; AUTO-gas definitions
+// are grouped by chainId and build/sign off ONE `client.simulateBatch` call
+// instead of N sequential `preflightRead` calls. `hasPythiaSimulateCapability`
+// is the capability probe a caller uses to decide whether this path is even
+// reachable, mirroring `hasPythiaBatchCapability`'s own shape exactly.
+describe("buildAndSignBatchForDelivery", () => {
+  function autoGasDef(over: Partial<CodexTxDefinition> = {}): CodexTxDefinition {
+    return baseDef({
+      config: { chainId: "0", gasPrice: 10000, gasLimit: 1500, autoGasLimit: true, ttl: 28800 },
+      ...over,
+    });
+  }
+
+  function expectedCalibratedGas(gasUsed: number): number {
+    return declareGasLimit(
+      {
+        simulatedGas: gasUsed,
+        simIncludesSize: true,
+        cmdBytes: Buffer.byteLength("UNSIGNED_CMD", "utf8"),
+        ed25519Signers: 1,
+        ceiling: AUTO_GAS_CEILING,
+      },
+      (g) => calculateAutoGasLimit(g),
+    ).gasLimit;
+  }
+
+  it("(a) a batch of 3 AUTO-gas definitions, all succeed → 3 results each calibrated at ITS OWN gas, simulateBatch called exactly once", async () => {
+    let signN = 0;
+    universalSignTransaction.mockImplementation(async () => {
+      signN++;
+      return {
+        cmd: JSON.stringify({ networkId: "stoa" }),
+        hash: `RK-${signN}`,
+        sigs: [{ sig: "x" }],
+      };
+    });
+    const gasValues = [500, 5000, 50000];
+    const simulateBatch = vi.fn(async (_chainId: string, cmds: unknown[]) =>
+      cmds.map((_c, i) => ({
+        index: i,
+        response: { result: { status: "success" }, gas: gasValues[i] },
+      })),
+    );
+    createClient.mockReturnValue({
+      dirtyRead,
+      submit,
+      listen,
+      preflightRead,
+      simulateBatch,
+    } as unknown as ReturnType<typeof createClient>);
+
+    const defs = [autoGasDef(), autoGasDef(), autoGasDef()];
+    const res = await buildAndSignBatchForDelivery(defs, ctx);
+
+    expect(res).toHaveLength(3);
+    expect(res.every((r) => r.ok)).toBe(true);
+    expect(simulateBatch).toHaveBeenCalledTimes(1);
+    expect(res.map((r) => (r.ok ? r.requestKey : null))).toEqual(["RK-1", "RK-2", "RK-3"]);
+
+    const setMetas = builderCalls.filter((c) => c.method === "setMeta");
+    // The rebuild (calibrated) setMeta call is the LAST one made for each leg,
+    // in processing order — proves each leg's rebuild used its OWN calibrated
+    // figure, not one shared value from (e.g.) the last leg processed.
+    const rebuildGasLimits = setMetas
+      .slice(-3)
+      .map((c) => (c.args[0] as { gasLimit: number }).gasLimit);
+    expect(rebuildGasLimits).toEqual(gasValues.map(expectedCalibratedGas));
+    expect(new Set(rebuildGasLimits).size).toBe(3);
+  });
+
+  it("(b) one of three reports a 'failure' simulate status → that one fails with the dirtyRead-style message, the other two succeed unaffected", async () => {
+    const simulateBatch = vi.fn(async (_chainId: string, cmds: unknown[]) =>
+      cmds.map((_c, i) =>
+        i === 1
+          ? {
+              index: i,
+              response: { result: { status: "failure", error: { message: "simulated failure" } } },
+            }
+          : { index: i, response: { result: { status: "success" }, gas: 700 } },
+      ),
+    );
+    createClient.mockReturnValue({
+      dirtyRead,
+      submit,
+      listen,
+      preflightRead,
+      simulateBatch,
+    } as unknown as ReturnType<typeof createClient>);
+
+    const defs = [autoGasDef(), autoGasDef(), autoGasDef()];
+    const res = await buildAndSignBatchForDelivery(defs, ctx);
+
+    expect(res[0]?.ok).toBe(true);
+    expect(res[2]?.ok).toBe(true);
+    expect(res[1]?.ok).toBe(false);
+    expect(!res[1]?.ok && (res[1] as { error: string }).error).toBe("simulated failure");
+  });
+
+  it("(c) one of three comes back as { index, error } with no response → that one fails naming the dial error, the other two succeed", async () => {
+    const simulateBatch = vi.fn(async (_chainId: string, cmds: unknown[]) =>
+      cmds.map((_c, i) =>
+        i === 1
+          ? { index: i, error: "dial timeout" }
+          : { index: i, response: { result: { status: "success" }, gas: 700 } },
+      ),
+    );
+    createClient.mockReturnValue({
+      dirtyRead,
+      submit,
+      listen,
+      preflightRead,
+      simulateBatch,
+    } as unknown as ReturnType<typeof createClient>);
+
+    const defs = [autoGasDef(), autoGasDef(), autoGasDef()];
+    const res = await buildAndSignBatchForDelivery(defs, ctx);
+
+    expect(res[0]?.ok).toBe(true);
+    expect(res[2]?.ok).toBe(true);
+    expect(res[1]?.ok).toBe(false);
+    expect(!res[1]?.ok && (res[1] as { error: string }).error).toMatch(/dial timeout/);
+  });
+
+  it("(i) simulateBatch's returned array simply OMITS an index (not an explicit {index,error} entry) → that one leg alone fails with 'returned no result for this leg', siblings succeed unaffected", async () => {
+    const simulateBatch = vi.fn(async (_chainId: string, cmds: unknown[]) =>
+      cmds
+        .map((_c, i) => ({ index: i, response: { result: { status: "success" }, gas: 700 } }))
+        // Simulate a genuinely missing entry — not `{ index, error }`, the
+        // index is just absent from the array entirely — distinct from case
+        // (c)'s explicit dial-error shape.
+        .filter((r) => r.index !== 1),
+    );
+    createClient.mockReturnValue({
+      dirtyRead,
+      submit,
+      listen,
+      preflightRead,
+      simulateBatch,
+    } as unknown as ReturnType<typeof createClient>);
+
+    const defs = [autoGasDef(), autoGasDef(), autoGasDef()];
+    const res = await buildAndSignBatchForDelivery(defs, ctx);
+
+    expect(res[0]?.ok).toBe(true);
+    expect(res[2]?.ok).toBe(true);
+    expect(res[1]?.ok).toBe(false);
+    expect(!res[1]?.ok && (res[1] as { error: string }).error).toBe(
+      "Pythia simulate-batch returned no result for this leg.",
+    );
+  });
+
+  it("(d) a MIXED batch of 2 AUTO-gas + 1 manual-gas definition → the manual-gas result is IDENTICAL to a direct buildAndSignForDelivery call, and simulateBatch only ever sees the 2 AUTO-gas cmds", async () => {
+    universalSignTransaction.mockResolvedValue({
+      cmd: JSON.stringify({ networkId: "stoa" }),
+      hash: "RK-FIXED",
+      sigs: [{ sig: "x" }],
+    });
+    const simulateBatch = vi.fn(async (_chainId: string, cmds: unknown[]) =>
+      cmds.map((_c, i) => ({ index: i, response: { result: { status: "success" }, gas: 700 } })),
+    );
+    createClient.mockReturnValue({
+      dirtyRead,
+      submit,
+      listen,
+      preflightRead,
+      simulateBatch,
+    } as unknown as ReturnType<typeof createClient>);
+
+    const manualDef = baseDef(); // autoGasLimit: false by default
+    const autoDef1 = autoGasDef();
+    const autoDef2 = autoGasDef();
+
+    const directManual = await buildAndSignForDelivery(manualDef, ctx);
+
+    const res = await buildAndSignBatchForDelivery([autoDef1, manualDef, autoDef2], ctx);
+
+    expect(res[1]).toEqual(directManual);
+    expect(simulateBatch).toHaveBeenCalledTimes(1);
+    expect(simulateBatch.mock.calls[0]?.[1]).toHaveLength(2);
+  });
+
+  it("(e) an AUTO-gas definition whose adopted gas exceeds the resolved ceiling → BuildAndSignFailure with the exact 'over the block limit' message, never a signed result", async () => {
+    const simulateBatch = vi.fn(async (_chainId: string, cmds: unknown[]) =>
+      cmds.map((_c, i) => ({
+        index: i,
+        response: { result: { status: "success" }, gas: 3_000_000 },
+      })),
+    );
+    createClient.mockReturnValue({
+      dirtyRead,
+      submit,
+      listen,
+      preflightRead,
+      simulateBatch,
+    } as unknown as ReturnType<typeof createClient>);
+
+    const res = await buildAndSignBatchForDelivery([autoGasDef()], ctx);
+
+    expect(res[0]?.ok).toBe(false);
+    expect(!res[0]?.ok && (res[0] as { error: string }).error).toBe(
+      `Transaction needs 3000000 gas, over the block limit of ${AUTO_GAS_CEILING} — no gas setting can mine it. Reduce the transaction's size or complexity.`,
+    );
+  });
+
+  it("(f) a zero-signer definition inside an otherwise-successful batch fails alone with the existing zero-signer message, the others still succeed", async () => {
+    const simulateBatch = vi.fn(async (_chainId: string, cmds: unknown[]) =>
+      cmds.map((_c, i) => ({ index: i, response: { result: { status: "success" }, gas: 700 } })),
+    );
+    createClient.mockReturnValue({
+      dirtyRead,
+      submit,
+      listen,
+      preflightRead,
+      simulateBatch,
+    } as unknown as ReturnType<typeof createClient>);
+
+    const zeroSignerDef = autoGasDef({ signers: [], gasPayer: { type: "codex" } });
+    const defs = [autoGasDef(), zeroSignerDef, autoGasDef()];
+    const res = await buildAndSignBatchForDelivery(defs, ctx);
+
+    expect(res[0]?.ok).toBe(true);
+    expect(res[2]?.ok).toBe(true);
+    expect(res[1]?.ok).toBe(false);
+    expect(!res[1]?.ok && (res[1] as { error: string }).error).toMatch(
+      /At least one signer is required to build a codex transaction\./,
+    );
+    // Only the two surviving definitions' cmds reach the simulate batch call.
+    expect(simulateBatch.mock.calls[0]?.[1]).toHaveLength(2);
+  });
+
+  it("(h) client.simulateBatch absent entirely → every AUTO-gas definition in the group becomes a failure naming the missing capability, never a throw", async () => {
+    createClient.mockReturnValue({ dirtyRead, submit, listen, preflightRead });
+
+    const defs = [autoGasDef(), autoGasDef()];
+    const res = await buildAndSignBatchForDelivery(defs, ctx);
+
+    expect(res).toHaveLength(2);
+    expect(res.every((r) => !r.ok)).toBe(true);
+    expect(
+      res.every((r) => !r.ok && /simulateBatch/.test((r as { error: string }).error)),
+    ).toBe(true);
+  });
+});
+
+describe("hasPythiaSimulateCapability", () => {
+  it("returns true when the resolved client exposes simulateBatch", async () => {
+    createClient.mockReturnValueOnce({
+      dirtyRead,
+      submit,
+      listen,
+      preflightRead,
+      simulateBatch: vi.fn(),
+    } as unknown as ReturnType<typeof createClient>);
+
+    const result = await hasPythiaSimulateCapability(ctx, "0");
+
+    expect(result).toBe(true);
+  });
+
+  it("returns false when the resolved client does not expose simulateBatch", async () => {
+    createClient.mockReturnValueOnce({ dirtyRead, submit, listen, preflightRead });
+
+    const result = await hasPythiaSimulateCapability(ctx, "0");
 
     expect(result).toBe(false);
   });

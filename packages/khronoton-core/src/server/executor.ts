@@ -787,6 +787,246 @@ export async function buildAndSignForDelivery(
 }
 
 /**
+ * One AUTO-gas definition mid-flight through its chainId group in
+ * {@link buildAndSignBatchForDelivery}: its resolved signers and its
+ * UNSIGNED, ceiling-limited build — the same two values
+ * `buildAndSignTransaction`'s own AUTO-gas branch carries forward from build
+ * to calibrate. `index` is the position in the ORIGINAL `definitions` array
+ * passed to `buildAndSignBatchForDelivery`, not the position within the
+ * group — every result is written back there.
+ */
+interface PendingAutoGasLeg {
+  index: number;
+  definition: CodexTxDefinition;
+  signers: CodexTxDefinition["signers"];
+  tx: IUnsignedCommand;
+}
+
+/**
+ * One chainId group's worth of AUTO-gas definitions, built/calibrated/signed
+ * off ONE `client.simulateBatch` call instead of N sequential
+ * `preflightRead` calls — the batched counterpart of
+ * `buildAndSignTransaction`'s AUTO-gas branch. Writes every definition's
+ * outcome (by its original index) into `results`; never throws, matching
+ * this file's F-002 "never throws" posture — any unexpected per-definition
+ * throw is caught and converted to a `BuildAndSignFailure` for THAT
+ * definition alone, never aborting its siblings' already-computed results.
+ */
+async function buildAndSignAutoGasGroup(
+  chainId: string,
+  indices: number[],
+  definitions: CodexTxDefinition[],
+  ctx: ExecutorCtx,
+  results: Array<BuildAndSignResult | BuildAndSignFailure>,
+): Promise<void> {
+  const { runtime, resolver } = ctx;
+
+  // Resolve signers per definition first — a zero-signers definition fails
+  // alone (same message `buildAndSignForDelivery` already uses) and is
+  // excluded from this group's simulate batch, rather than aborting the
+  // whole group.
+  const pending: PendingAutoGasLeg[] = [];
+  for (const index of indices) {
+    const definition = definitions[index];
+    const signers = effectiveSigners(definition, runtime.namespace);
+    if (signers.length === 0) {
+      results[index] = {
+        ok: false,
+        chainId: definition.config.chainId,
+        error: "At least one signer is required to build a codex transaction.",
+      };
+      continue;
+    }
+    // `tx` is filled in below, once per surviving entry — placeholder here
+    // keeps the signer-resolution and build steps as two clearly separate
+    // passes, matching the design doc's own ordering.
+    pending.push({ index, definition, signers, tx: undefined as unknown as IUnsignedCommand });
+  }
+  if (pending.length === 0) return;
+
+  // ONE client, ONE ceiling for the whole group — the entire point of
+  // batching is to stop resolving these per-definition.
+  const client = runtime.createClient(runtime.getPactUrl(chainId));
+  const ceiling = await resolveCeiling(ctx.config?.autoGasCeiling, client, chainId);
+
+  if (!client.simulateBatch) {
+    // Unreachable in practice — callers check capability first — but must
+    // degrade to a clear per-leg failure rather than throw.
+    for (const leg of pending) {
+      results[leg.index] = {
+        ok: false,
+        chainId: leg.definition.config.chainId,
+        error: "Pythia simulateBatch capability missing from the resolved client.",
+      };
+    }
+    return;
+  }
+
+  // Build each surviving definition's UNSIGNED, ceiling-limited tx — exactly
+  // like `buildAndSignTransaction`'s own AUTO-gas branch. An unexpected
+  // throw here (e.g. a runtime missing `gasMeta`) fails that ONE definition
+  // alone.
+  const built: PendingAutoGasLeg[] = [];
+  for (const leg of pending) {
+    try {
+      leg.tx = buildTransaction(runtime, leg.definition, leg.signers, ceiling);
+      built.push(leg);
+    } catch (e) {
+      results[leg.index] = {
+        ok: false,
+        chainId: leg.definition.config.chainId,
+        error: describeThrown(e, "submit"),
+      };
+    }
+  }
+  if (built.length === 0) return;
+
+  const cmds = built.map((leg) => ({ cmd: leg.tx.cmd, hash: leg.tx.hash, sigs: [] as unknown[] }));
+
+  let simResults: Array<{ index: number; response?: DirtyReadResult; error?: string }>;
+  try {
+    simResults = await client.simulateBatch(chainId, cmds);
+  } catch (e) {
+    const error = describeThrown(e, "submit");
+    for (const leg of built) {
+      results[leg.index] = { ok: false, chainId: leg.definition.config.chainId, error };
+    }
+    return;
+  }
+  const byGlobalIndex = new Map(simResults.map((r) => [r.index, r] as const));
+
+  // Calibrate + rebuild + sign each surviving leg whose simulate result
+  // adopted real gas — sequentially, so one leg's unexpected throw (e.g.
+  // `signTransaction` rejecting) is caught and converted to a failure for
+  // THAT leg alone without disturbing its siblings' already-written results.
+  for (let i = 0; i < built.length; i++) {
+    const leg = built[i];
+    try {
+      const result = byGlobalIndex.get(i);
+      if (!result) {
+        results[leg.index] = {
+          ok: false,
+          chainId: leg.definition.config.chainId,
+          error: "Pythia simulate-batch returned no result for this leg.",
+        };
+        continue;
+      }
+      if (result.response === undefined) {
+        results[leg.index] = {
+          ok: false,
+          chainId: leg.definition.config.chainId,
+          error: result.error
+            ? `Pythia simulate-batch dial failed: ${result.error}`
+            : "Pythia simulate-batch returned no result for this leg.",
+        };
+        continue;
+      }
+      if (result.response.result.status !== "success") {
+        results[leg.index] = {
+          ok: false,
+          chainId: leg.definition.config.chainId,
+          error: dirtyReadError(result.response.result),
+          rawResult: result.response.result,
+        };
+        continue;
+      }
+
+      // Adopted ONLY here, per the design's one correctness-critical branch:
+      // `result.response.result.status === "success"`.
+      const gasUsed = result.response.gas || 0;
+      if (gasUsed > ceiling) {
+        results[leg.index] = {
+          ok: false,
+          chainId: leg.definition.config.chainId,
+          error: `Transaction needs ${gasUsed} gas, over the block limit of ${ceiling} — no gas setting can mine it. Reduce the transaction's size or complexity.`,
+          rawResult: result.response.result,
+          gasUsed,
+        };
+        continue;
+      }
+
+      // The EXACT existing calibration sequence from
+      // `buildAndSignTransaction`'s AUTO-gas branch, reused verbatim.
+      let tx = leg.tx;
+      if (gasUsed > 0) {
+        const calibrated = calibrateAutoGas(runtime, tx, gasUsed, leg.signers, ceiling);
+        tx = buildTransaction(runtime, leg.definition, leg.signers, calibrated);
+      }
+      const signed = await signTransaction(runtime, resolver, leg.signers, tx);
+
+      // Same request-key/networkId derivation `buildAndSignTransaction`
+      // already uses.
+      const signedAny = signed as { hash?: unknown; cmd?: unknown };
+      const derivedRequestKey = typeof signedAny.hash === "string" ? signedAny.hash : null;
+      let derivedNetworkId: string | undefined;
+      try {
+        const parsed = JSON.parse(
+          typeof signedAny.cmd === "string" ? signedAny.cmd : "{}",
+        ) as { networkId?: string };
+        if (typeof parsed.networkId === "string") derivedNetworkId = parsed.networkId;
+      } catch {
+        /* cmd not JSON-parseable — leave networkId undefined */
+      }
+
+      results[leg.index] = {
+        ok: true,
+        chainId: leg.definition.config.chainId,
+        signed,
+        requestKey: derivedRequestKey,
+        networkId: derivedNetworkId,
+        client,
+      };
+    } catch (e) {
+      results[leg.index] = {
+        ok: false,
+        chainId: leg.definition.config.chainId,
+        error: describeThrown(e, "submit"),
+      };
+    }
+  }
+}
+
+/**
+ * Drop-in replacement for calling {@link buildAndSignForDelivery} once per
+ * definition: returns one result per input `definitions` entry, in the SAME
+ * order, in the exact same `BuildAndSignResult | BuildAndSignFailure` union.
+ * Manual-gas definitions go through the EXISTING, unchanged
+ * `buildAndSignForDelivery` one at a time — this function never alters that
+ * path. AUTO-gas definitions are grouped by `definition.config.chainId` (in
+ * practice always one group) and build/calibrate/sign off ONE
+ * `client.simulateBatch` call per group instead of N sequential
+ * `preflightRead` calls (see `docs/work/pythia-simulate-batch-gas/design.md`).
+ *
+ * Never throws (F-002): every per-definition failure — including an
+ * unexpected throw anywhere in a definition's own build/sign work — is
+ * converted to a `BuildAndSignFailure` for that definition alone.
+ */
+export async function buildAndSignBatchForDelivery(
+  definitions: CodexTxDefinition[],
+  ctx: ExecutorCtx,
+): Promise<Array<BuildAndSignResult | BuildAndSignFailure>> {
+  const results: Array<BuildAndSignResult | BuildAndSignFailure> = new Array(definitions.length);
+
+  const autoGasIndicesByChain = new Map<string, number[]>();
+  for (let index = 0; index < definitions.length; index++) {
+    const definition = definitions[index];
+    if (definition.config.autoGasLimit) {
+      const indices = autoGasIndicesByChain.get(definition.config.chainId) ?? [];
+      indices.push(index);
+      autoGasIndicesByChain.set(definition.config.chainId, indices);
+    } else {
+      results[index] = await buildAndSignForDelivery(definition, ctx);
+    }
+  }
+
+  for (const [chainId, indices] of autoGasIndicesByChain) {
+    await buildAndSignAutoGasGroup(chainId, indices, definitions, ctx, results);
+  }
+
+  return results;
+}
+
+/**
  * Whether the chain's resolved {@link ChainClient} supports Pythia's batch
  * delivery surface — both `openBatch` and `broadcast` must exist; a client
  * missing either is not treated as Pythia-capable for routing purposes (a
@@ -802,6 +1042,22 @@ export async function hasPythiaBatchCapability(
   const { runtime } = ctx;
   const client = runtime.createClient(runtime.getPactUrl(chainId));
   return typeof client.openBatch === "function" && typeof client.broadcast === "function";
+}
+
+/**
+ * Whether the chain's resolved {@link ChainClient} supports Pythia's batched
+ * gas-simulation surface (`simulateBatch`) — mirrors
+ * `hasPythiaBatchCapability`'s own shape exactly. Never throws: client
+ * creation itself can't throw (per `createClient`'s contract elsewhere in
+ * this codebase), and no network call is made here.
+ */
+export async function hasPythiaSimulateCapability(
+  ctx: ExecutorCtx,
+  chainId: string,
+): Promise<boolean> {
+  const { runtime } = ctx;
+  const client = runtime.createClient(runtime.getPactUrl(chainId));
+  return typeof client.simulateBatch === "function";
 }
 
 async function runFire(
