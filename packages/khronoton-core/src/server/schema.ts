@@ -236,6 +236,17 @@ export function installSchema(db: Database): void {
   // status enum value, so the existing CHECK constraint is untouched. See
   // `store/runs.ts`'s `claimLegForSubmit`/`releaseLegClaim`.
   ensureColumn(db, "codex_cronoton_run_legs", "claimed_at", "TEXT");
+  // Live build-progress observability (docs/work/khronoton-live-build-progress/
+  // design.md): `built_at` is stamped once a leg's command has genuinely been
+  // built+signed on a LIVE run — distinct from the simulate path's
+  // `SimulateChainHooks.onLeg` (`chain-simulate.ts`), which is unrelated and
+  // unchanged by this column. Nullable and purely additive via `ensureColumn`,
+  // same as `claimed_at` above — covers both a fresh install and an
+  // already-provisioned database through the one code path. Unlike
+  // `claimed_at`, `built_at` never participates in any fencing/correctness
+  // check — it is observational only, never a `WHERE` guard anything contends
+  // on.
+  ensureColumn(db, "codex_cronoton_run_legs", "built_at", "TEXT");
   // Pythia batch store model (docs/work/pythia-batch-store-model): `batch_id`
   // identifies which Pythia batch a leg was appended to (so a later pass can
   // poll that batch's status), and `reference_tag` is the string tag sent to

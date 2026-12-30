@@ -1828,6 +1828,192 @@ describe("buildAndSignBatchForDelivery", () => {
       res.every((r) => !r.ok && /simulateBatch/.test((r as { error: string }).error)),
     ).toBe(true);
   });
+
+  it("(j) a batch of 3 AUTO-gas definitions, all succeed → onLegBuilt fires once per leg, in index order, from inside the group loop", async () => {
+    // Explicit, self-contained mock (not inherited from a sibling test) — a
+    // valid string `hash` is what makes `requestKey` genuinely non-null,
+    // which is what actually gates `onLegBuilt` (review-found fix).
+    universalSignTransaction.mockResolvedValue({
+      cmd: JSON.stringify({ networkId: "stoa" }),
+      hash: "RK-FIXED",
+      sigs: [{ sig: "x" }],
+    });
+    const simulateBatch = vi.fn(async (_chainId: string, cmds: unknown[]) =>
+      cmds.map((_c, i) => ({ index: i, response: { result: { status: "success" }, gas: 700 } })),
+    );
+    createClient.mockReturnValue({
+      dirtyRead,
+      submit,
+      listen,
+      preflightRead,
+      simulateBatch,
+    } as unknown as ReturnType<typeof createClient>);
+
+    const onLegBuilt = vi.fn();
+    const defs = [autoGasDef(), autoGasDef(), autoGasDef()];
+    const res = await buildAndSignBatchForDelivery(defs, ctx, onLegBuilt);
+
+    expect(res.every((r) => r.ok)).toBe(true);
+    expect(onLegBuilt).toHaveBeenCalledTimes(3);
+    expect(onLegBuilt.mock.calls.map((c) => c[0])).toEqual([0, 1, 2]);
+  });
+
+  it("(k) one of three AUTO-gas definitions fails its simulate → onLegBuilt fires only for the two succeeding indices, never the failed one", async () => {
+    universalSignTransaction.mockResolvedValue({
+      cmd: JSON.stringify({ networkId: "stoa" }),
+      hash: "RK-FIXED",
+      sigs: [{ sig: "x" }],
+    });
+    const simulateBatch = vi.fn(async (_chainId: string, cmds: unknown[]) =>
+      cmds.map((_c, i) =>
+        i === 1
+          ? {
+              index: i,
+              response: { result: { status: "failure", error: { message: "simulated failure" } } },
+            }
+          : { index: i, response: { result: { status: "success" }, gas: 700 } },
+      ),
+    );
+    createClient.mockReturnValue({
+      dirtyRead,
+      submit,
+      listen,
+      preflightRead,
+      simulateBatch,
+    } as unknown as ReturnType<typeof createClient>);
+
+    const onLegBuilt = vi.fn();
+    const defs = [autoGasDef(), autoGasDef(), autoGasDef()];
+    const res = await buildAndSignBatchForDelivery(defs, ctx, onLegBuilt);
+
+    expect(res[1]?.ok).toBe(false);
+    expect(onLegBuilt).toHaveBeenCalledTimes(2);
+    expect(onLegBuilt.mock.calls.map((c) => c[0])).toEqual([0, 2]);
+  });
+
+  it("(l) a MIXED batch of 2 AUTO-gas + 1 manual-gas definition, all succeed → onLegBuilt fires for all three indices, proving the manual-gas split branch fires it too", async () => {
+    universalSignTransaction.mockResolvedValue({
+      cmd: JSON.stringify({ networkId: "stoa" }),
+      hash: "RK-FIXED",
+      sigs: [{ sig: "x" }],
+    });
+    const simulateBatch = vi.fn(async (_chainId: string, cmds: unknown[]) =>
+      cmds.map((_c, i) => ({ index: i, response: { result: { status: "success" }, gas: 700 } })),
+    );
+    createClient.mockReturnValue({
+      dirtyRead,
+      submit,
+      listen,
+      preflightRead,
+      simulateBatch,
+    } as unknown as ReturnType<typeof createClient>);
+
+    const onLegBuilt = vi.fn();
+    const manualDef = baseDef(); // autoGasLimit: false by default
+    const autoDef1 = autoGasDef();
+    const autoDef2 = autoGasDef();
+
+    const res = await buildAndSignBatchForDelivery([autoDef1, manualDef, autoDef2], ctx, onLegBuilt);
+
+    expect(res.every((r) => r.ok)).toBe(true);
+    expect(onLegBuilt).toHaveBeenCalledTimes(3);
+    expect(onLegBuilt.mock.calls.map((c) => c[0]).sort()).toEqual([0, 1, 2]);
+  });
+
+  it("(m) onLegBuilt omitted → buildAndSignBatchForDelivery still completes normally with no throw", async () => {
+    const simulateBatch = vi.fn(async (_chainId: string, cmds: unknown[]) =>
+      cmds.map((_c, i) => ({ index: i, response: { result: { status: "success" }, gas: 700 } })),
+    );
+    createClient.mockReturnValue({
+      dirtyRead,
+      submit,
+      listen,
+      preflightRead,
+      simulateBatch,
+    } as unknown as ReturnType<typeof createClient>);
+
+    const defs = [autoGasDef(), autoGasDef()];
+    await expect(buildAndSignBatchForDelivery(defs, ctx)).resolves.toHaveLength(2);
+  });
+
+  it("(n) onLegBuilt itself throws when called → buildAndSignBatchForDelivery still completes normally and still returns the correct successful results", async () => {
+    universalSignTransaction.mockResolvedValue({
+      cmd: JSON.stringify({ networkId: "stoa" }),
+      hash: "RK-FIXED",
+      sigs: [{ sig: "x" }],
+    });
+    const simulateBatch = vi.fn(async (_chainId: string, cmds: unknown[]) =>
+      cmds.map((_c, i) => ({ index: i, response: { result: { status: "success" }, gas: 700 } })),
+    );
+    createClient.mockReturnValue({
+      dirtyRead,
+      submit,
+      listen,
+      preflightRead,
+      simulateBatch,
+    } as unknown as ReturnType<typeof createClient>);
+
+    const onLegBuilt = vi.fn(() => {
+      throw new Error("observer exploded");
+    });
+    const defs = [autoGasDef(), autoGasDef(), autoGasDef()];
+    const res = await buildAndSignBatchForDelivery(defs, ctx, onLegBuilt);
+
+    expect(res.every((r) => r.ok)).toBe(true);
+    expect(onLegBuilt).toHaveBeenCalledTimes(3);
+  });
+
+  it("(o) an AUTO-gas leg that succeeds (ok:true) but derives a null requestKey (non-string signed hash) → onLegBuilt is NOT called for it, even though the result is still ok:true", async () => {
+    // `submitBatchViaPythia`'s own finalize loop treats `ok:true` with a
+    // `null` requestKey identically to a build failure (releases the claim,
+    // audits `submit_failed`) — `onLegBuilt`/`built_at` must agree, or a leg
+    // that function treats as failed would already have been stamped built.
+    universalSignTransaction.mockResolvedValue({
+      cmd: JSON.stringify({ networkId: "stoa" }),
+      hash: 12345, // non-string — derivedRequestKey becomes null
+      sigs: [{ sig: "x" }],
+    });
+    const simulateBatch = vi.fn(async (_chainId: string, cmds: unknown[]) =>
+      cmds.map((_c, i) => ({ index: i, response: { result: { status: "success" }, gas: 700 } })),
+    );
+    createClient.mockReturnValue({
+      dirtyRead,
+      submit,
+      listen,
+      preflightRead,
+      simulateBatch,
+    } as unknown as ReturnType<typeof createClient>);
+
+    const onLegBuilt = vi.fn();
+    const defs = [autoGasDef()];
+    const res = await buildAndSignBatchForDelivery(defs, ctx, onLegBuilt);
+
+    expect(res[0]?.ok).toBe(true);
+    expect(res[0]?.ok && res[0].requestKey).toBe(null);
+    expect(onLegBuilt).not.toHaveBeenCalled();
+  });
+
+  it("(p) a manual-gas leg that succeeds (ok:true) but derives a null requestKey → onLegBuilt is NOT called for it either (same gate as the AUTO-gas path)", async () => {
+    universalSignTransaction.mockResolvedValue({
+      cmd: JSON.stringify({ networkId: "stoa" }),
+      hash: 12345, // non-string — derivedRequestKey becomes null
+      sigs: [{ sig: "x" }],
+    });
+    createClient.mockReturnValue({
+      dirtyRead,
+      submit,
+      listen,
+      preflightRead,
+    } as unknown as ReturnType<typeof createClient>);
+
+    const onLegBuilt = vi.fn();
+    const manualDef = baseDef(); // autoGasLimit: false by default
+    const res = await buildAndSignBatchForDelivery([manualDef], ctx, onLegBuilt);
+
+    expect(res[0]?.ok).toBe(true);
+    expect(res[0]?.ok && res[0].requestKey).toBe(null);
+    expect(onLegBuilt).not.toHaveBeenCalled();
+  });
 });
 
 describe("hasPythiaSimulateCapability", () => {

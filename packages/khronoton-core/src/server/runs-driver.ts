@@ -65,6 +65,7 @@ import {
   recoverExpiredBatchLeg,
   releaseExpiredLegClaims,
   releaseLegClaim,
+  markLegBuilt,
   markLegConfirmed,
   markLegFailed,
   markLegSubmitted,
@@ -276,6 +277,7 @@ async function handleSubmitLeg(
   });
 
   if (result.ok && result.requestKey && result.chainId) {
+    markLegBuilt(leg.id, claimedAt, { db: ctx.db });
     markLegSubmitted(leg.id, { requestKey: result.requestKey, chainId: result.chainId, claimedAt }, { db: ctx.db });
     return true;
   }
@@ -955,12 +957,19 @@ async function submitBatchViaPythia(
     built = await buildAndSignBatchForDelivery(
       claimed.map((c) => c.definition),
       executorCtx,
+      (index: number) => markLegBuilt(claimed[index]!.leg.id, claimedAt, { db: ctx.db }),
     );
   } else {
     built = [];
-    for (const { definition } of claimed) {
+    for (const { leg, definition } of claimed) {
       try {
-        built.push(await buildAndSignForDelivery(definition, executorCtx));
+        const result = await buildAndSignForDelivery(definition, executorCtx);
+        built.push(result);
+        // Gated on `requestKey` too, not just `ok` — the finalize loop
+        // below treats `ok:true` with a `null` requestKey identically to a
+        // build failure (releases the claim, audits `submit_failed`), so
+        // `built_at` must agree (review-found consistency fix).
+        if (result.ok && result.requestKey) markLegBuilt(leg.id, claimedAt, { db: ctx.db });
       } catch (err) {
         built.push({
           ok: false,

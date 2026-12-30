@@ -86,6 +86,10 @@ export interface CodexCronotonRunLegRow {
   error_message: string | null;
   submitted_at: string | null;
   confirmed_at: string | null;
+  /** Set once by {@link markLegBuilt} when this leg's command has been built
+   * and signed on a LIVE run (docs/work/khronoton-live-build-progress/
+   * design.md); `null` until then. Never cleared once set. */
+  built_at: string | null;
   attempt: number;
   /** Set by {@link claimLegForSubmit} while a submit attempt is in flight;
    * cleared by {@link releaseLegClaim} on a failed submit so a later pass
@@ -600,6 +604,26 @@ export function markLegSubmitted(
   if (result.changes !== 1) {
     throw new LegAlreadySubmittedError(legId);
   }
+}
+
+/**
+ * Stamp `built_at`, once a leg's command has genuinely been built+signed on
+ * a LIVE run (docs/work/khronoton-live-build-progress/design.md). Unlike
+ * {@link markLegSubmitted}'s `WHERE status = 'pending'${fenceClause}` guard,
+ * this is a plain, UNCONDITIONAL `UPDATE ... WHERE id = ?` — no status check,
+ * no claim-token fence, no return value, and it never throws. This is
+ * deliberate, not an oversight: `claimed_at` is a live fencing token other
+ * code checks `claimed_at = <token>` against for race safety, so
+ * `markLegSubmitted` MUST guard its write or risk two racing callers
+ * clobbering each other. `built_at` never gates or races against anything —
+ * nothing else ever reads it to decide what it may or may not do — so the
+ * simplest possible write is also the correct one. An update against a
+ * nonexistent `legId` is a harmless no-op (zero rows touched, no error),
+ * matching this column's purely-observational, non-correctness-critical
+ * role.
+ */
+export function markLegBuilt(legId: string, builtAt: string, dep: DbDep): void {
+  dep.db.prepare("UPDATE codex_cronoton_run_legs SET built_at = ? WHERE id = ?").run(builtAt, legId);
 }
 
 /**

@@ -39,6 +39,11 @@ import { getYieldPool, upsertYield } from "./store/yields.js";
 import { YieldNotFoundError } from "./pure/yields.js";
 import * as executorModule from "./executor.js";
 import * as runAdvanceModule from "./pure/run-advance.js";
+// Namespace import solely so `markLegBuilt` can be `vi.spyOn`'d (docs/work/
+// khronoton-live-build-progress/design.md) — mirrors this file's existing
+// `executorModule`/`runAdvanceModule` namespace-import-for-spying pattern,
+// not a parallel reimplementation.
+import * as runsStoreModule from "./store/runs.js";
 import { AUTO_GAS_CEILING, CLAIM_LEASE_MS, DEFAULT_SUBMIT_CONCURRENCY, RUN_STEP_DEADLINE_MS } from "./seams.js";
 import type { ChainClient, ChainRuntime, KeyResolver, OnAudit } from "./seams.js";
 import { declareGasLimit } from "./pure/gas-declaration.js";
@@ -303,6 +308,20 @@ describe("driveRunOnce — a freshly created run's step 0 is planned AND submitt
     // fully determined: NOW + the default RUN_STEP_DEADLINE_MS, not just
     // "some non-null value" — pins the actual computeStepDeadline arithmetic.
     expect(run!.deadline_at).toBe(new Date(NOW.getTime() + RUN_STEP_DEADLINE_MS).toISOString());
+  });
+
+  it("(r) stamps built_at on the leg, coincident with (and no later than) submitted_at — handleSubmitLeg's monolithic build+submit path (docs/work/khronoton-live-build-progress/design.md)", async () => {
+    insertSingleStep("cc-1", 0);
+    const runId = createRun({ codexCronotonId: "cc-1", stepCount: 1 }, { db });
+
+    await driveRunOnce(runId, NOW, makeCtx());
+
+    const legs = listRunLegs(runId, { db });
+    expect(legs).toHaveLength(1);
+    expect(legs[0].status).toBe("submitted");
+    expect(legs[0].built_at).not.toBeNull();
+    expect(legs[0].submitted_at).not.toBeNull();
+    expect(legs[0].built_at! <= legs[0].submitted_at!).toBe(true);
   });
 });
 
@@ -3199,6 +3218,77 @@ describe(
       expect(legsAfter.every((l) => l.status === "submitted")).toBe(true);
       expect(legsAfter[0].id).toBe(legsBefore[0].id);
       expect(legsAfter[2].id).toBe(legsBefore[2].id);
+    });
+
+    // `built_at` wiring (docs/work/khronoton-live-build-progress/design.md) —
+    // `submitBatchViaPythia`'s two PASS 2 branches (non-batched per-leg loop,
+    // batched `onLegBuilt` callback) each stamp `built_at` the instant a
+    // leg's own build genuinely succeeds.
+    it("(s) non-batched path: 3 legs, all succeed — built_at is stamped per-leg, each no later than its own submitted_at", async () => {
+      const K = 3;
+      const runId = insertParallelStepWithLegs("rd-test-pythia-built-at-nonbatched", K);
+      // Pythia-batch-capable (so this still routes through
+      // `submitBatchViaPythia`) but NOT simulate-capable, and no AUTO-gas
+      // legs either — `useBatchedSim` stays false, so PASS 2 takes the
+      // non-batched `buildAndSignForDelivery` loop, not the batched call.
+      currentClient = makePythiaCapableClient();
+
+      await driveRunOnce(runId, NOW, makeCtx());
+
+      const legs = listRunLegs(runId, { db }).sort((a, b) => a.leg_index - b.leg_index);
+      expect(legs).toHaveLength(K);
+      for (const leg of legs) {
+        expect(leg.status).toBe("submitted");
+        expect(leg.built_at).not.toBeNull();
+        expect(leg.submitted_at).not.toBeNull();
+        expect(leg.built_at! <= leg.submitted_at!).toBe(true);
+      }
+    });
+
+    it("(t) batched AUTO-gas path: 3 legs, all succeed — built_at is stamped per-leg via the onLegBuilt callback (proven by markLegBuilt's own call count/arguments), not once for the whole group after buildAndSignBatchForDelivery returns", async () => {
+      const K = 3;
+      const overrides = Object.fromEntries(
+        Array.from({ length: K }, (_, i) => [i, { definitionJson: JSON.stringify(makeAutoGasLeg(`(leg-${i})`)) }]),
+      );
+      const runId = insertParallelStepWithLegs("rd-test-pythia-built-at-batched", K, overrides);
+      currentClient = makePythiaSimulateCapableClient();
+      simulateBatch.mockImplementation(async (_chainId: string, cmds: unknown[]) =>
+        cmds.map((_c, i) => ({ index: i, response: { result: { status: "success" }, gas: 700 } })),
+      );
+      const legsBefore = listRunLegs(runId, { db }).sort((a, b) => a.leg_index - b.leg_index);
+      const markLegBuiltSpy = vi.spyOn(runsStoreModule, "markLegBuilt");
+
+      await driveRunOnce(runId, NOW, makeCtx({ config: { pythiaSimulateBatchGas: true } }));
+
+      // The real property under test: markLegBuilt genuinely fired once PER
+      // LEG, in leg order, via the callback — not once for the whole group
+      // after the batched call resolved.
+      expect(markLegBuiltSpy).toHaveBeenCalledTimes(K);
+      expect(markLegBuiltSpy.mock.calls.map((call) => call[0])).toEqual(legsBefore.map((l) => l.id));
+
+      const legs = listRunLegs(runId, { db }).sort((a, b) => a.leg_index - b.leg_index);
+      expect(legs).toHaveLength(K);
+      for (const leg of legs) {
+        expect(leg.status).toBe("submitted");
+        expect(leg.built_at).not.toBeNull();
+        expect(leg.submitted_at).not.toBeNull();
+        expect(leg.built_at! <= leg.submitted_at!).toBe(true);
+      }
+    });
+
+    it("(u) a leg whose build/parse FAILS (reusing case (d)'s malformed-definition fixture) never gets built_at stamped, while its succeeding siblings' built_at IS set", async () => {
+      const K = 5;
+      const runId = insertParallelStepWithLegs("rd-test-pythia-built-at-failure", K, {
+        2: { definitionJson: "{not-valid-json" },
+      });
+      currentClient = makePythiaCapableClient();
+
+      await driveRunOnce(runId, NOW, makeCtx());
+
+      const legs = listRunLegs(runId, { db }).sort((a, b) => a.leg_index - b.leg_index);
+      expect(legs[2].status).toBe("pending");
+      expect(legs[2].built_at).toBeNull();
+      expect(legs.filter((l) => l.leg_index !== 2).every((l) => l.built_at !== null)).toBe(true);
     });
   },
 );

@@ -787,6 +787,22 @@ export async function buildAndSignForDelivery(
 }
 
 /**
+ * Invoke a hook if present, swallowing any throw — mirrors
+ * `chain-simulate.ts`'s own `safeHook` exactly (not imported from there: the
+ * two files stay independent, matching how `chain-simulate.ts` itself doesn't
+ * export it either). An observability hook must never be able to break the
+ * real build/sign work it's merely observing.
+ */
+function safeHook<Args extends unknown[]>(hook: ((...args: Args) => void) | undefined, ...args: Args): void {
+  if (!hook) return;
+  try {
+    hook(...args);
+  } catch {
+    // Best-effort, deliberately silent — see this function's own doc.
+  }
+}
+
+/**
  * One AUTO-gas definition mid-flight through its chainId group in
  * {@link buildAndSignBatchForDelivery}: its resolved signers and its
  * UNSIGNED, ceiling-limited build — the same two values
@@ -818,6 +834,7 @@ async function buildAndSignAutoGasGroup(
   definitions: CodexTxDefinition[],
   ctx: ExecutorCtx,
   results: Array<BuildAndSignResult | BuildAndSignFailure>,
+  onLegBuilt?: (index: number) => void,
 ): Promise<void> {
   const { runtime, resolver } = ctx;
 
@@ -976,6 +993,15 @@ async function buildAndSignAutoGasGroup(
         networkId: derivedNetworkId,
         client,
       };
+      // Only fire the hook when a request key was genuinely derivable —
+      // `submitBatchViaPythia`'s own finalize loop treats `ok:true` with a
+      // `null` requestKey identically to a build failure (releases the
+      // claim, audits `submit_failed`), so `onLegBuilt` must agree: firing
+      // it on a result this same package treats as a failure moments later
+      // would contradict "built_at is never stamped for a leg whose build
+      // failed" (review-found, see docs/work/khronoton-live-build-progress/
+      // design.md).
+      if (derivedRequestKey) safeHook(onLegBuilt, leg.index);
     } catch (e) {
       results[leg.index] = {
         ok: false,
@@ -1000,10 +1026,19 @@ async function buildAndSignAutoGasGroup(
  * Never throws (F-002): every per-definition failure — including an
  * unexpected throw anywhere in a definition's own build/sign work — is
  * converted to a `BuildAndSignFailure` for that definition alone.
+ *
+ * `onLegBuilt`, if provided, is called once per definition, synchronously,
+ * the instant THAT definition's result is written as `{ ok: true, ... }` —
+ * for both the manual-gas split and the AUTO-gas group's own per-leg loop —
+ * with `index` being that definition's position in the INPUT `definitions`
+ * array (the same index `results[index]` uses). Never called for a failed
+ * build. Swallows its own throw (see `safeHook`) — never lets an
+ * observability hook break real build/sign work.
  */
 export async function buildAndSignBatchForDelivery(
   definitions: CodexTxDefinition[],
   ctx: ExecutorCtx,
+  onLegBuilt?: (index: number) => void,
 ): Promise<Array<BuildAndSignResult | BuildAndSignFailure>> {
   const results: Array<BuildAndSignResult | BuildAndSignFailure> = new Array(definitions.length);
 
@@ -1016,11 +1051,16 @@ export async function buildAndSignBatchForDelivery(
       autoGasIndicesByChain.set(definition.config.chainId, indices);
     } else {
       results[index] = await buildAndSignForDelivery(definition, ctx);
+      // Same `requestKey`-not-just-`ok` gate as the AUTO-gas group's own
+      // success site below — a review-found consistency fix, see this
+      // function's own doc comment.
+      const manualResult = results[index]!;
+      if (manualResult.ok && manualResult.requestKey) safeHook(onLegBuilt, index);
     }
   }
 
   for (const [chainId, indices] of autoGasIndicesByChain) {
-    await buildAndSignAutoGasGroup(chainId, indices, definitions, ctx, results);
+    await buildAndSignAutoGasGroup(chainId, indices, definitions, ctx, results, onLegBuilt);
   }
 
   return results;

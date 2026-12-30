@@ -34,6 +34,7 @@ import {
   listRunLegsByBatchId,
   listRunsForCronoton,
   listStrandedSubmittedLegs,
+  markLegBuilt,
   markLegConfirmed,
   markLegFailed,
   markLegSubmitted,
@@ -510,6 +511,46 @@ describe("markLegConfirmed / markLegFailed", () => {
     const [leg] = listRunLegs(runId, { db });
     expect(leg.status).toBe("failed");
     expect(leg.confirmed_at).toBeNull();
+  });
+});
+
+describe("markLegBuilt — the unconditional, unfenced observational setter (docs/work/khronoton-live-build-progress/design.md)", () => {
+  it("stamps built_at on a still-pending leg, leaving status and every other lifecycle timestamp untouched", () => {
+    const runId = createRun({ codexCronotonId: "cc-1", stepCount: 3 }, { db });
+    const legId = insertRunLeg(
+      { runId, stepIndex: 0, legIndex: 0, definitionJson: "{}" },
+      { db },
+    );
+
+    markLegBuilt(legId, "2026-01-01T00:00:00.000Z", { db });
+
+    const [leg] = listRunLegs(runId, { db });
+    expect(leg.built_at).toBe("2026-01-01T00:00:00.000Z");
+    expect(leg.status).toBe("pending");
+    expect(leg.claimed_at).toBeNull();
+    expect(leg.submitted_at).toBeNull();
+    expect(leg.confirmed_at).toBeNull();
+  });
+
+  it("does not collide with or disturb a leg that already went through markLegSubmitted", () => {
+    const runId = createRun({ codexCronotonId: "cc-1", stepCount: 3 }, { db });
+    const legId = insertRunLeg(
+      { runId, stepIndex: 0, legIndex: 0, definitionJson: "{}" },
+      { db },
+    );
+    markLegSubmitted(legId, { requestKey: "abc", chainId: "0" }, { db });
+    const [before] = listRunLegs(runId, { db });
+
+    expect(() => markLegBuilt(legId, "2026-01-01T00:00:00.000Z", { db })).not.toThrow();
+
+    const [after] = listRunLegs(runId, { db });
+    expect(after.built_at).toBe("2026-01-01T00:00:00.000Z");
+    expect(after.status).toBe(before.status);
+    expect(after.submitted_at).toBe(before.submitted_at);
+  });
+
+  it("is a harmless no-op for a nonexistent legId — never throws", () => {
+    expect(() => markLegBuilt("no-such-leg", "2026-01-01T00:00:00.000Z", { db })).not.toThrow();
   });
 });
 

@@ -1448,6 +1448,7 @@ function leg(overrides: Partial<{
     error_message: overrides.error_message ?? null,
     submitted_at: null,
     confirmed_at: null,
+    built_at: null,
     attempt: 0,
     claimed_at: null,
     batch_id: null,

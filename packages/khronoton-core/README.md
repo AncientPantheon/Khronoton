@@ -6,6 +6,8 @@ Khronoton is the "When do I act?" Constructor of the Pantheon architecture — t
 
 ## Status
 
+**`0.37.5` on public npmjs** — **PATCH, additive observability, no behavior change.** Released 2026-12-30. Per a handoff from the Ouronet Hub, adds a per-leg BUILD-progress signal on a LIVE transaction run — the live-fire counterpart to the existing simulate/dry-run `SimulateChainHooks.onLeg`. New `codex_cronoton_run_legs.built_at` column (the Hub's own preferred shape over a public hook), added via the existing `ensureColumn` migration; new `markLegBuilt` store function, deliberately unfenced (never reuses `claimed_at`, which is a live fencing token elsewhere — overwriting it would have broken that). Stamped with genuine per-leg granularity even inside the batched Pythia build path via a new `onLegBuilt` callback threaded through `buildAndSignBatchForDelivery`/`buildAndSignAutoGasGroup` (mirrors `chain-simulate.ts`'s own `safeHook` convention) — not a renamed bulk stamp. Reviewed via nectar: found and fixed a real gating inconsistency (a successful build can still derive a `null` requestKey, which `submitBatchViaPythia` already treats as a failure elsewhere, but the hook wasn't checking that) plus a related test-quality gap it was masking, both proved non-vacuous via revert-and-reproduce. **1940 specs pass.**
+
 **`0.37.4` on public npmjs** — **PATCH, opt-in.** Released 2026-12-29. Wires Pythia's `POST /stoachain/simulate-batch` (v3.5.1) into the live delivery build loop, per an Ancient Holdings Hub handoff measuring ~4.4-4.6 s/leg on sequential per-leg `preflightRead` AUTO-gas sizing (~19 min to build a 251-leg evict step before its first delivery call). New `ChainClient.simulateBatch?` on `withPythiaBatching` (chunks at Pythia's real 250-cmd cap, dispatches concurrently via the existing `runWithBoundedConcurrency` pool, with a 413-halving/5xx-retry sibling to `appendChunkWithRetry`). New `buildAndSignBatchForDelivery` (`executor.ts`) batches AUTO-gas legs' gas-sizing through one `simulateBatch` call per chain, adopting gas ONLY when `results[i].response.result.status === "success"` — every other outcome fails that one leg alone, never adopts a bogus ceiling-sized gas figure (a failed Pact `/local` has historically over-minted when that figure was trusted blindly). Manual-gas legs untouched. Gated by a new, independent `Config.pythiaSimulateBatchGas` kill switch (default off) wired into `submitBatchViaPythia`, proved byte-identical to the pre-existing per-leg loop when off via a dedicated regression test. Reviewed via nectar — closed one MEDIUM test-coverage gap (an untested "index silently omitted" result shape), proved non-vacuous via revert-and-reproduce. **1926 specs pass.**
 
 **`0.37.3` on public npmjs** — **PATCH.** Released 2026-12-28. Ships the other five, non-blocking asks from Pythia's v3.5.0 handoff (0.37.2 shipped the one blocking TTL ask): byte-based `appendToBatch` chunking (`maxChunkBytes`, default 4 MiB, measured via `TextEncoder`, `chunkSize` now a secondary bound), smart 413 handling (halve-and-retry down to a chunk of one, then propagate), a bounded 3-attempt retry for 5xx/network failures on `appendToBatch` chunks only, a build-time refusal when a batch's survivor count exceeds `Config.pythiaMaxBatchItems ?? PYTHIA_MAX_BATCH_ITEMS` (25,000, with wave orchestration explicitly declined for now — no planner has ever approached that scale), and client-side `validateLegTtl` rejecting non-numeric or over-ceiling `meta.ttl`/`meta.creationTime` before any HTTP call (with a specific milliseconds-vs-seconds hint). Reviewed via nectar — a first review agent was dispatched but never reported back (lost to a session boundary), so a second, fully independent pass was run from scratch; came back with zero findings across all seven verification angles, including a live re-run of `tsc`/`vitest`. **1903 specs pass.**
@@ -427,6 +429,44 @@ npm install @ancientpantheon/khronoton-core
 ```
 
 ## Version history
+
+**v0.37.5** — Per a handoff from the Ouronet Hub, adds a per-leg BUILD-progress signal on a LIVE
+transaction run — the live-fire counterpart to the existing simulate/dry-run
+`SimulateChainHooks.onLeg` (`submitted_at`/`confirmed_at` already ticked per-leg; the BUILD phase
+had no per-leg signal at all, only `claimed_at`, written before the slow part even starts).
+**Shape chosen: (B), a dedicated `built_at` column** — the Hub's own explicitly preferred option
+over a public `onBuildLeg` hook, since it fits their existing leg-row model with no new streaming
+protocol and is durable across a worker reload. New `codex_cronoton_run_legs.built_at TEXT`,
+nullable, added via the existing idempotent `ensureColumn` migration mechanism (same one
+`claimed_at`/`batch_id`/`reference_tag` went through). **Deliberately NOT reusing `claimed_at`**:
+that column is a live fencing token other code checks `claimed_at = <token>` against for race
+safety (`claimLegForSubmit`/`markLegSubmitted`/`releaseLegClaim`) — overwriting it post-build would
+have invalidated that fencing and reopened the exact concurrency gap it was introduced to close. New
+`markLegBuilt(legId, builtAt, dep)` store function instead: a deliberately unfenced, unconditional
+write, since this column never gates or races against anything. **Genuine per-leg granularity, not
+a renamed bulk stamp**: stamped at both live-run build call sites — `handleSubmitLeg` (coincident
+with `submitted_at`, since that path's build+submit is one monolithic call with no exposed
+build-complete hook) and `submitBatchViaPythia`'s two branches (non-batched loop: per-leg inline;
+batched branch — the actual bottleneck case, e.g. a 251-leg Pythia-routed evict step — via a new
+optional `onLegBuilt?: (index: number) => void` callback threaded through
+`buildAndSignBatchForDelivery`/`buildAndSignAutoGasGroup`, mirroring `chain-simulate.ts`'s own
+`safeHook` convention, firing the instant each leg's own signing work completes INSIDE that one
+batched call rather than once for the whole group after it returns — which would have been
+indistinguishable from today's `claimed_at` bulk-jump for the exact scenario this topic exists to
+fix). **Reviewed via nectar**: traced the index-mapping correctness of the batched callback across
+`buildAndSignAutoGasGroup`'s chainId-grouping (confirmed correct) and whether `markLegBuilt` could
+ever fire on a failed build (confirmed it couldn't, for the realistic case) — found and fixed one
+real inconsistency: a successful build (`ok:true`) can still derive a `null` requestKey, which
+`submitBatchViaPythia`'s own finalize loop already treats identically to a failure, but the two
+Pythia-routed hook call sites were gating only on `.ok`, not also `.requestKey`, unlike
+`handleSubmitLeg`'s own stricter gate — fixed to match, which also surfaced and fixed a related
+test-quality gap (two of the hook's own unit tests were inheriting a non-string mock `hash` from a
+sibling test rather than setting their own). Both fixes proved non-vacuous via
+revert-and-reproduce. One unrelated scope gap found and fixed during build: a hand-built
+`CodexCronotonRunLegRow`-shaped fixture in `ChainedBuilder.test.tsx` needed a `built_at: null` line
+to stay in sync with the now-required field — confirmed via grep to be the only such fixture in the
+repo. Full design: `docs/work/khronoton-live-build-progress/design.md`. **1940 specs pass** (118
+files, run twice for stability).
 
 **v0.37.4** — Wires Pythia's `POST /stoachain/simulate-batch` (v3.5.1) into the live
 transaction-delivery build loop, per a handoff from the Ancient Holdings Hub (a khronoton-core
