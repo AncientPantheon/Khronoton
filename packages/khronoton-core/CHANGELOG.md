@@ -4,6 +4,36 @@ All notable changes to `@ancientpantheon/khronoton-core`.
 
 The engine's pre-extraction history lives in the AncientHoldings hub, whose inline scheduler ("Cronoton") this package extracts and generalises.
 
+## 0.37.6 — 2026-12-31
+
+**PATCH — performance fix, no breaking change.** Per a Hub handoff on `VaultRewardsEvictor`
+(502-leg evict step): toggling 0.37.4's `pythiaSimulateBatchGas` made NO measurable difference
+(~0.16 vs ~0.21 legs/sec) because that flag only ever batched **AUTO-gas** legs — evict's planner
+uses **manual gas**, so the flag was structurally a no-op for that step. Manual-gas legs still paid
+one real per-leg `client.dirtyRead` node round trip each, via the untouched
+`buildAndSignForDelivery` single-leg path. Full design: `docs/work/pythia-manual-gas-batching/design.md`.
+
+Extends `buildAndSignBatchForDelivery`/`buildAndSignGroup` (renamed from `buildAndSignAutoGasGroup`)
+in `executor.ts` so a chainId group's ONE combined `client.simulateBatch` call now covers **both**
+manual-gas (correctness-check only, replacing `dirtyRead`) and AUTO-gas (gas-adoption + calibrate,
+unchanged mechanism) legs together — verified against the real `@stoachain/kadena-stoic-legacy`
+client and Pythia's own `simulate-batch` route source that both `dirtyRead` and `simulateBatch` run
+the node at the byte-identical `preflight: false, signatureVerification: false` mode, so routing a
+manual leg's real (already-computed) signatures through the batched call instead of a solo
+`dirtyRead` is a pure batching change, not a semantic one. Adds a per-call keypair-resolution cache
+(`cachingResolver`) so a signer shared by every leg in a batch (the common case) is resolved at
+most once instead of once per leg. Also fixes a real-but-previously-harmless gas-sizing bug found
+while verifying the above: AUTO-gas calibration sourced from `simulateBatch` was hardcoding
+`simIncludesSize: true`, correct for the *single-leg* `preflightRead` path (`preflight: true`) but
+wrong for a `simulateBatch`-sourced reading (always `preflight: false`) — a new
+`calibrateBatchedAutoGas` gives the batched call site its own `simIncludesSize: false` call,
+leaving `calibrateAutoGas`'s existing single-leg caller untouched. `submitBatchViaPythia`'s
+`useBatchedSim` gating in `runs-driver.ts` no longer requires at least one AUTO-gas leg to be
+present — an all-manual-gas claimed batch now reaches the batched path too (the flag and
+capability check still gate it independently; a host that never sets
+`pythiaSimulateBatchGas` sees byte-identical behavior to before). Reviewed via nectar: no
+functional/correctness findings, two stale doc-comment drifts found and fixed. **1944 specs pass.**
+
 ## 0.37.5 — 2026-12-30
 
 **PATCH — additive observability, no behavior change.** Per a handoff from the Ouronet Hub

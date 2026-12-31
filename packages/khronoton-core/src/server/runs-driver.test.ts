@@ -3091,7 +3091,16 @@ describe(
       return declareGasLimit(
         {
           simulatedGas: gasUsed,
-          simIncludesSize: true,
+          // T1 (docs/work/pythia-manual-gas-batching/design.md) fixed
+          // `buildAndSignGroup`'s own batched calibration call to
+          // `simIncludesSize: false` (a `simulateBatch`-sourced gas figure
+          // is a `preflight: false` reading, same as a dirty read — unlike
+          // the single-leg `buildAndSignTransaction` AUTO-gas branch, which
+          // genuinely calls `preflightRead` and correctly stays `true`).
+          // Stale `true` here (pre-T1) made this test fail the instant T1
+          // landed in `executor.ts` — not a T2 behavior change, just this
+          // helper catching up to match.
+          simIncludesSize: false,
           cmdBytes: Buffer.byteLength("{}", "utf8"), // this file's fake builder's fixed unsigned `tx.cmd`
           ed25519Signers: 1,
           ceiling: AUTO_GAS_CEILING,
@@ -3128,12 +3137,45 @@ describe(
       expect(new Set(rebuildGasLimits).size).toBe(K);
     });
 
-    it("(n) pythiaSimulateBatchGas:true with a batch of ONLY manual-gas legs never calls simulateBatch, and dirtyRead is called per leg exactly as before this topic", async () => {
+    // (n) originally asserted the OPPOSITE of what follows: that an
+    // all-manual-gas batch's `useBatchedSim` gate was correctly SKIPPED
+    // (simulateBatch never called, dirtyRead called per leg) because
+    // `useBatchedSim` required at least one AUTO-gas leg. That requirement
+    // is the exact gap `docs/work/pythia-manual-gas-batching/design.md`
+    // closes: now that T1 made `buildAndSignBatchForDelivery` correct for an
+    // all-manual-gas input, gating the batched path behind "AUTO-gas present"
+    // was a structural no-op for any manual-gas-only step (the handoff's own
+    // `VaultRewardsEvictor` evict case). This is a DELIBERATE, EXPECTED
+    // behavior change from this topic, not a regression — `simulateBatch` is
+    // now called (not skipped) and `dirtyRead` is NOT called for this exact
+    // input. Verified via revert-and-reproduce: with the old
+    // `claimed.some((c) => c.definition.config.autoGasLimit) &&` conjunct
+    // still in place, this test fails — `simulateBatch` is never called (0
+    // calls) and `dirtyRead` is called 3 times instead, because the 3
+    // manual-gas legs take the per-leg `buildAndSignForDelivery` branch, not
+    // the batched one.
+    it("(n) pythiaSimulateBatchGas:true with a batch of ONLY manual-gas legs NOW calls simulateBatch (not skipped), and dirtyRead is never called — the gap this topic closes", async () => {
       const K = 3;
       const runId = insertParallelStepWithLegs("rd-test-pythia-simulate-batch-manual-only", K);
       currentClient = makePythiaSimulateCapableClient();
+      simulateBatch.mockImplementation(async (_chainId: string, cmds: unknown[]) =>
+        cmds.map((_c, i) => ({ index: i, response: { result: { status: "success" } } })),
+      );
 
       await driveRunOnce(runId, NOW, makeCtx({ config: { pythiaSimulateBatchGas: true } }));
+
+      expect(simulateBatch).toHaveBeenCalledTimes(1);
+      expect(dirtyRead).not.toHaveBeenCalled();
+      const legs = listRunLegs(runId, { db });
+      expect(legs.every((l) => l.status === "submitted")).toBe(true);
+    });
+
+    it("(n2) pythiaSimulateBatchGas:false (unset) with a batch of ONLY manual-gas legs and a simulate-capable client still takes the per-leg dirtyRead path — the flag itself (not just capability) gates the batched path, even post-fix", async () => {
+      const K = 3;
+      const runId = insertParallelStepWithLegs("rd-test-pythia-simulate-batch-manual-only-flag-off", K);
+      currentClient = makePythiaSimulateCapableClient();
+
+      await driveRunOnce(runId, NOW, makeCtx());
 
       expect(simulateBatch).not.toHaveBeenCalled();
       expect(dirtyRead).toHaveBeenCalledTimes(K);

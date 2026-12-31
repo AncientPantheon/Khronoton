@@ -932,21 +932,30 @@ async function submitBatchViaPythia(
     }
   }
 
-  // Batched-gas-sizing path (docs/work/pythia-simulate-batch-gas/design.md):
-  // only reachable when the flag is explicitly on, the claimed batch has at
-  // least one AUTO-gas leg, and the resolved client is simulate-capable.
-  // Guarded against an empty `claimed` array (every leg lost its claim race)
-  // so the capability check below never runs against an undefined index.
+  // Batched-gas-sizing path (docs/work/pythia-simulate-batch-gas/design.md,
+  // widened by docs/work/pythia-manual-gas-batching/design.md): reachable
+  // whenever the flag is explicitly on and the resolved client is
+  // simulate-capable — regardless of whether any claimed leg is AUTO-gas,
+  // manual-gas, or a mix. The "at least one AUTO-gas leg" requirement that
+  // used to gate this (removed here) made the flag a structural no-op for an
+  // all-manual-gas batch (e.g. VaultRewardsEvictor's evict step, the handoff
+  // behind this topic): `buildAndSignBatchForDelivery` now handles both gas
+  // modes correctly in one combined `simulateBatch` call per chain group, so
+  // a manual-gas-only batch benefits from batching too. Guarded against an
+  // empty `claimed` array (every leg lost its claim race) so the capability
+  // check below never runs against an undefined index.
   const useBatchedSim =
     claimed.length > 0 &&
     (ctx.config?.pythiaSimulateBatchGas ?? false) &&
-    claimed.some((c) => c.definition.config.autoGasLimit) &&
     (await hasPythiaSimulateCapability(executorCtx, claimed[0]!.definition.config.chainId));
 
   // PASS 2 — build + sign every claimed leg, either via ONE batched
-  // `buildAndSignBatchForDelivery` call (flag on AND capable AND at least
-  // one AUTO-gas leg present) or via today's unchanged per-leg
-  // `buildAndSignForDelivery` loop (the literal pre-existing sequential
+  // `buildAndSignBatchForDelivery` call (flag on AND capable — no longer
+  // requires an AUTO-gas leg to be present, since
+  // `buildAndSignBatchForDelivery` now handles an all-manual-gas batch
+  // correctly too, see docs/work/pythia-manual-gas-batching/design.md) or
+  // via today's unchanged per-leg `buildAndSignForDelivery` loop (the
+  // literal pre-existing sequential
   // loop, just now building an outcome array instead of acting on each
   // result inline). Either branch produces one outcome per `claimed` entry,
   // in the same order, which the SAME per-leg step below then turns into a

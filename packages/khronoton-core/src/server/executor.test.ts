@@ -1583,14 +1583,16 @@ describe("hasPythiaBatchCapability", () => {
   });
 });
 
-// ── pythia-simulate-batch-gas: batched AUTO-gas build/sign + capability ────
+// ── pythia-simulate-batch-gas / pythia-manual-gas-batching: batched build ──
 // `buildAndSignBatchForDelivery` is a drop-in replacement for calling
-// `buildAndSignForDelivery` once per definition: manual-gas definitions go
-// through that EXACT existing per-leg path unchanged; AUTO-gas definitions
-// are grouped by chainId and build/sign off ONE `client.simulateBatch` call
-// instead of N sequential `preflightRead` calls. `hasPythiaSimulateCapability`
-// is the capability probe a caller uses to decide whether this path is even
-// reachable, mirroring `hasPythiaBatchCapability`'s own shape exactly.
+// `buildAndSignForDelivery` once per definition: EVERY definition — AUTO-gas
+// and manual-gas alike — is grouped by chainId and build/sign off ONE
+// combined `client.simulateBatch` call per group instead of N sequential
+// per-leg node round trips (AUTO-gas: `preflightRead`; manual-gas:
+// `dirtyRead`, batched since docs/work/pythia-manual-gas-batching).
+// `hasPythiaSimulateCapability` is the capability probe a caller uses to
+// decide whether this path is even reachable, mirroring
+// `hasPythiaBatchCapability`'s own shape exactly.
 describe("buildAndSignBatchForDelivery", () => {
   function autoGasDef(over: Partial<CodexTxDefinition> = {}): CodexTxDefinition {
     return baseDef({
@@ -1599,7 +1601,42 @@ describe("buildAndSignBatchForDelivery", () => {
     });
   }
 
+  // Mirrors `dirtyReadError`'s own (not-exported) exact format
+  // (`result.error?.message || "Transaction simulation failed on-chain."`) —
+  // used to prove a manual-gas leg's batched-correctness-check failure
+  // message is unchanged in wording from what its old per-leg `dirtyRead`
+  // failure would have said (see test (b)'s own equivalent AUTO-gas
+  // assertion, which this mirrors for the manual-gas case).
+  function expectedDirtyReadError(result: { error?: { message?: string } }): string {
+    return result.error?.message || "Transaction simulation failed on-chain.";
+  }
+
+  // Batched AUTO-gas legs calibrate via `calibrateBatchedAutoGas`, whose
+  // `simIncludesSize: false` differs from the single-leg `calibrateAutoGas`
+  // path (still `simIncludesSize: true`, genuinely `preflightRead`-sourced —
+  // see docs/work/pythia-manual-gas-batching/design.md). This helper
+  // computes the batched (`false`) expectation directly from
+  // `declareGasLimit`, never a hand-typed magic number, so a future change to
+  // the calibration inputs can't silently desync this test's own expectation
+  // from the production call it's checking.
   function expectedCalibratedGas(gasUsed: number): number {
+    return declareGasLimit(
+      {
+        simulatedGas: gasUsed,
+        simIncludesSize: false,
+        cmdBytes: Buffer.byteLength("UNSIGNED_CMD", "utf8"),
+        ed25519Signers: 1,
+        ceiling: AUTO_GAS_CEILING,
+      },
+      (g) => calculateAutoGasLimit(g),
+    ).gasLimit;
+  }
+
+  // The OLD (pre-fix) expectation, with `simIncludesSize: true` — used ONLY
+  // to assert the batched path's real calibrated value does NOT match what
+  // the (wrong, for this call site) `true` flag would have produced, so this
+  // test would fail if the `simIncludesSize: false` fix were ever reverted.
+  function expectedCalibratedGasWithSizeIncluded(gasUsed: number): number {
     return declareGasLimit(
       {
         simulatedGas: gasUsed,
@@ -1654,6 +1691,11 @@ describe("buildAndSignBatchForDelivery", () => {
       .map((c) => (c.args[0] as { gasLimit: number }).gasLimit);
     expect(rebuildGasLimits).toEqual(gasValues.map(expectedCalibratedGas));
     expect(new Set(rebuildGasLimits).size).toBe(3);
+    // Proves the batched path genuinely calibrates with `simIncludesSize:
+    // false` — if the flag flip in `calibrateBatchedAutoGas` were ever
+    // reverted to `true`, this would fail even though the assertion above
+    // alone would not catch it for every gasUsed value.
+    expect(rebuildGasLimits).not.toEqual(gasValues.map(expectedCalibratedGasWithSizeIncluded));
   });
 
   it("(b) one of three reports a 'failure' simulate status → that one fails with the dirtyRead-style message, the other two succeed unaffected", async () => {
@@ -1737,12 +1779,22 @@ describe("buildAndSignBatchForDelivery", () => {
     );
   });
 
-  it("(d) a MIXED batch of 2 AUTO-gas + 1 manual-gas definition → the manual-gas result is IDENTICAL to a direct buildAndSignForDelivery call, and simulateBatch only ever sees the 2 AUTO-gas cmds", async () => {
-    universalSignTransaction.mockResolvedValue({
+  it("(d) a MIXED batch of 2 AUTO-gas + 1 manual-gas definition → the manual leg signs via the SAME mechanism as before, but its correctness check is now folded into ONE combined simulateBatch call (never a per-leg dirtyRead)", async () => {
+    // `universalSignTransaction` returns the SAME artifact regardless of
+    // which definition/tx it's called for (an unconditional
+    // `mockResolvedValue`) — so asserting the manual leg's `.signed` equals
+    // THIS object is exactly "identical to what directly building+signing
+    // the same definition with this same mocked universalSignTransaction
+    // would produce": the signing mechanism itself (signTransaction →
+    // universalSignTransaction) is unchanged by this topic, only how the
+    // leg's correctness is checked afterward (simulateBatch vs. the old
+    // per-leg dirtyRead) changed.
+    const manualSignedArtifact = {
       cmd: JSON.stringify({ networkId: "stoa" }),
-      hash: "RK-FIXED",
-      sigs: [{ sig: "x" }],
-    });
+      hash: "RK-MANUAL",
+      sigs: [{ sig: "manual-sig" }],
+    };
+    universalSignTransaction.mockResolvedValue(manualSignedArtifact);
     const simulateBatch = vi.fn(async (_chainId: string, cmds: unknown[]) =>
       cmds.map((_c, i) => ({ index: i, response: { result: { status: "success" }, gas: 700 } })),
     );
@@ -1758,13 +1810,19 @@ describe("buildAndSignBatchForDelivery", () => {
     const autoDef1 = autoGasDef();
     const autoDef2 = autoGasDef();
 
-    const directManual = await buildAndSignForDelivery(manualDef, ctx);
-
     const res = await buildAndSignBatchForDelivery([autoDef1, manualDef, autoDef2], ctx);
 
-    expect(res[1]).toEqual(directManual);
+    expect(res[1]?.ok).toBe(true);
+    expect(res[1]?.ok && res[1].signed).toEqual(manualSignedArtifact);
+    // The key new behavior: ONE combined simulateBatch call covering all
+    // THREE legs (2 AUTO-gas sentinel probes + 1 manual-gas correctness
+    // check) — never two separate calls, never a call with only the 2
+    // AUTO-gas cmds.
     expect(simulateBatch).toHaveBeenCalledTimes(1);
-    expect(simulateBatch.mock.calls[0]?.[1]).toHaveLength(2);
+    expect(simulateBatch.mock.calls[0]?.[1]).toHaveLength(3);
+    // Proves the manual leg's OLD per-leg correctness-check mechanism was
+    // genuinely bypassed, not merely that the new one "also" ran alongside it.
+    expect(dirtyRead).not.toHaveBeenCalled();
   });
 
   it("(e) an AUTO-gas definition whose adopted gas exceeds the resolved ceiling → BuildAndSignFailure with the exact 'over the block limit' message, never a signed result", async () => {
@@ -1999,11 +2057,21 @@ describe("buildAndSignBatchForDelivery", () => {
       hash: 12345, // non-string — derivedRequestKey becomes null
       sigs: [{ sig: "x" }],
     });
+    // A manual-gas leg now ALSO goes through `simulateBatch`'s combined
+    // correctness check (no more per-leg `dirtyRead` fallback) — mirrors
+    // sibling test (o)'s own `simulateBatch` mock shape exactly, just for
+    // this single manual-gas leg, so the leg actually reaches the ok:true /
+    // null-requestKey outcome this test means to exercise, instead of
+    // failing earlier on the `!client.simulateBatch` guard.
+    const simulateBatch = vi.fn(async () => [
+      { index: 0, response: { result: { status: "success" }, gas: 700 } },
+    ]);
     createClient.mockReturnValue({
       dirtyRead,
       submit,
       listen,
       preflightRead,
+      simulateBatch,
     } as unknown as ReturnType<typeof createClient>);
 
     const onLegBuilt = vi.fn();
@@ -2013,6 +2081,109 @@ describe("buildAndSignBatchForDelivery", () => {
     expect(res[0]?.ok).toBe(true);
     expect(res[0]?.ok && res[0].requestKey).toBe(null);
     expect(onLegBuilt).not.toHaveBeenCalled();
+    // Same genuine-bypass proof as test (d): the manual leg's old per-leg
+    // correctness-check mechanism never ran.
+    expect(dirtyRead).not.toHaveBeenCalled();
+  });
+
+  it("(q) a manual-gas-ONLY batch (no AUTO-gas legs at all) → the manual-gas path alone enters the batched flow: simulateBatch IS called, dirtyRead is NEVER called, every leg's .signed is the real signed artifact with a correctly derived request key", async () => {
+    let signN = 0;
+    universalSignTransaction.mockImplementation(async () => {
+      signN++;
+      return {
+        cmd: JSON.stringify({ networkId: "stoa" }),
+        hash: `RK-MANUAL-${signN}`,
+        sigs: [{ sig: `manual-sig-${signN}` }],
+      };
+    });
+    const simulateBatch = vi.fn(async (_chainId: string, cmds: unknown[]) =>
+      cmds.map((_c, i) => ({ index: i, response: { result: { status: "success" }, gas: 700 } })),
+    );
+    createClient.mockReturnValue({
+      dirtyRead,
+      submit,
+      listen,
+      preflightRead,
+      simulateBatch,
+    } as unknown as ReturnType<typeof createClient>);
+
+    const defs = [baseDef(), baseDef(), baseDef()]; // all autoGasLimit: false
+    const res = await buildAndSignBatchForDelivery(defs, ctx);
+
+    expect(res).toHaveLength(3);
+    expect(res.every((r) => r.ok)).toBe(true);
+    // Proves the manual-gas-ONLY path alone now enters the batched flow (not
+    // just a mixed batch, which test (d) already covers).
+    expect(simulateBatch).toHaveBeenCalledTimes(1);
+    expect(simulateBatch.mock.calls[0]?.[1]).toHaveLength(3);
+    expect(dirtyRead).not.toHaveBeenCalled();
+    expect(res.map((r) => (r.ok ? r.requestKey : null))).toEqual([
+      "RK-MANUAL-1",
+      "RK-MANUAL-2",
+      "RK-MANUAL-3",
+    ]);
+    expect(res.map((r) => (r.ok ? r.signed : null))).toEqual([
+      { cmd: JSON.stringify({ networkId: "stoa" }), hash: "RK-MANUAL-1", sigs: [{ sig: "manual-sig-1" }] },
+      { cmd: JSON.stringify({ networkId: "stoa" }), hash: "RK-MANUAL-2", sigs: [{ sig: "manual-sig-2" }] },
+      { cmd: JSON.stringify({ networkId: "stoa" }), hash: "RK-MANUAL-3", sigs: [{ sig: "manual-sig-3" }] },
+    ]);
+  });
+
+  it("(r) a manual-gas leg whose batched correctness check returns status 'failure' → BuildAndSignFailure with the EXACT message dirtyReadError would produce for that raw result", async () => {
+    const rawFailureResult = { status: "failure", error: { message: "manual leg exploded on-chain" } };
+    const simulateBatch = vi.fn(async () => [
+      { index: 0, response: { result: rawFailureResult } },
+    ]);
+    createClient.mockReturnValue({
+      dirtyRead,
+      submit,
+      listen,
+      preflightRead,
+      simulateBatch,
+    } as unknown as ReturnType<typeof createClient>);
+
+    const manualDef = baseDef(); // autoGasLimit: false by default
+    const res = await buildAndSignBatchForDelivery([manualDef], ctx);
+
+    expect(res[0]?.ok).toBe(false);
+    expect(!res[0]?.ok && (res[0] as { error: string }).error).toBe(
+      expectedDirtyReadError(rawFailureResult),
+    );
+    expect(!res[0]?.ok && (res[0] as { rawResult: unknown }).rawResult).toEqual(rawFailureResult);
+    // The manual leg's correctness check ran through the batched call, never
+    // the old per-leg mechanism.
+    expect(dirtyRead).not.toHaveBeenCalled();
+  });
+
+  it("(s) 4 legs (2 AUTO-gas + 2 manual-gas) sharing the SAME signer public key → resolver.getKeyPairByPublicKey is called AT MOST ONCE for that key across the whole call", async () => {
+    universalSignTransaction.mockResolvedValue({
+      cmd: JSON.stringify({ networkId: "stoa" }),
+      hash: "RK-FIXED",
+      sigs: [{ sig: "x" }],
+    });
+    const simulateBatch = vi.fn(async (_chainId: string, cmds: unknown[]) =>
+      cmds.map((_c, i) => ({ index: i, response: { result: { status: "success" }, gas: 700 } })),
+    );
+    createClient.mockReturnValue({
+      dirtyRead,
+      submit,
+      listen,
+      preflightRead,
+      simulateBatch,
+    } as unknown as ReturnType<typeof createClient>);
+
+    // All four legs share the SAME default signer (PUB_A, deduped against
+    // the gas-station signer by `effectiveSigners`) — two AUTO-gas (which
+    // sign once, after calibration) and two manual-gas (which sign up front,
+    // during prepare) — the exact "same signers/gasPayer reference resolved
+    // once per leg" cost a real planner's fanned-out batch pays without this
+    // cache (see docs/work/pythia-manual-gas-batching/design.md).
+    const defs = [autoGasDef(), baseDef(), autoGasDef(), baseDef()];
+    const res = await buildAndSignBatchForDelivery(defs, ctx);
+
+    expect(res.every((r) => r.ok)).toBe(true);
+    expect(getKeyPairByPublicKey).toHaveBeenCalledTimes(1);
+    expect(getKeyPairByPublicKey).toHaveBeenCalledWith(PUB_A);
   });
 });
 

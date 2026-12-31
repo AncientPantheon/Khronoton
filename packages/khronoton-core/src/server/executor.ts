@@ -41,6 +41,7 @@ import type {
   KeyResolver,
   Config,
   UniversalKeypair,
+  IKadenaKeypair,
   IUnsignedCommand,
   ListenResult,
   DirtyReadResult,
@@ -317,6 +318,43 @@ async function signTransaction(
   return signed;
 }
 
+/**
+ * Wrap a {@link KeyResolver} with a per-call in-flight cache — scoped to
+ * EXACTLY ONE {@link buildAndSignBatchForDelivery} call, NEVER module-level
+ * or cross-call: a resolver that ever supports key rotation mid-process must
+ * never serve a stale keypair across unrelated runs. The FIRST resolution
+ * for a given public key starts the real resolver call; every LATER request
+ * for the SAME key within this one batch awaits the SAME in-flight promise
+ * rather than issuing a second resolver call — closing the "the same
+ * signers/gasPayer reference gets resolved once per leg" cost a 502-leg
+ * evict step pays today (see docs/work/pythia-manual-gas-batching/
+ * design.md). `signTransaction` itself is NOT changed by this — it stays a
+ * thin "resolve each signer, call `universalSignTransaction`" function; the
+ * caching lives entirely in this wrapper, constructed once at the top of
+ * `buildAndSignBatchForDelivery` and threaded down to every
+ * `signTransaction` call it makes, for BOTH gas modes.
+ *
+ * Cache value type is `Promise<IKadenaKeypair>`, matching
+ * `KeyResolver.getKeyPairByPublicKey`'s own real return type exactly (NOT
+ * `UniversalKeypair`, a differently-shaped type `signTransaction` builds
+ * FROM an `IKadenaKeypair` locally — caching the wrong shape here would not
+ * type-check against the resolver this wraps).
+ */
+function cachingResolver(resolver: KeyResolver): KeyResolver {
+  const cache = new Map<string, Promise<IKadenaKeypair>>();
+  return {
+    ...resolver,
+    getKeyPairByPublicKey: (publicKey: string) => {
+      let pending = cache.get(publicKey);
+      if (!pending) {
+        pending = resolver.getKeyPairByPublicKey(publicKey);
+        cache.set(publicKey, pending);
+      }
+      return pending;
+    },
+  };
+}
+
 /** Extract a human-readable error from a dirty-read/failure result. */
 function dirtyReadError(result: { error?: { message?: string } }): string {
   return result.error?.message || "Transaction simulation failed on-chain.";
@@ -385,6 +423,48 @@ function calibrateAutoGas(
     {
       simulatedGas: gasUsed,
       simIncludesSize: true,
+      cmdBytes: Buffer.byteLength(tx.cmd, "utf8"),
+      ed25519Signers: signers.length,
+      ceiling,
+    },
+    (g) => runtime.calculateAutoGasLimit(g),
+  ).gasLimit;
+}
+
+/**
+ * The AUTO-gas calibration call for `buildAndSignGroup`'s OWN batched call
+ * site ONLY — copies `calibrateAutoGas`'s exact `declareGasLimit` call shape
+ * (same `cmdBytes`/`ed25519Signers`/`ceiling` fields, same `legacyLadder`
+ * callback), with ONE field changed: `simIncludesSize: false`, not `true`.
+ *
+ * `declareGasLimit`'s own doc comment is explicit about which value belongs
+ * where: `true` for a `preflight=true` reading (the whole pipeline ran, so
+ * the figure already contains the transaction-size charge — only the
+ * post-signature size DELTA still needs adding); `false` for a dirty read
+ * (execution gas only, so the FULL size charge needs adding). `gasUsed` here
+ * always comes from `client.simulateBatch`, and both the real
+ * `@stoachain/kadena-stoic-legacy` client and Pythia's own `simulate-batch`
+ * route run the node at `preflight: false` for that call — unlike
+ * `calibrateAutoGas`'s OTHER caller, `buildAndSignTransaction`'s single-leg
+ * AUTO-gas branch, which genuinely calls `client.preflightRead`
+ * (`preflight: true`) and so correctly keeps `simIncludesSize: true`.
+ * `calibrateAutoGas` itself is intentionally left untouched (still
+ * `simIncludesSize: true`) rather than given a parameter, so that caller's
+ * own correctness can't be accidentally perturbed by this one's needs — see
+ * docs/work/pythia-manual-gas-batching/design.md's "Found while verifying"
+ * section for the full citation chain.
+ */
+function calibrateBatchedAutoGas(
+  runtime: ChainRuntime,
+  tx: IUnsignedCommand,
+  gasUsed: number,
+  signers: CodexTxDefinition["signers"],
+  ceiling: number,
+): number {
+  return declareGasLimit(
+    {
+      simulatedGas: gasUsed,
+      simIncludesSize: false,
       cmdBytes: Buffer.byteLength(tx.cmd, "utf8"),
       ed25519Signers: signers.length,
       ceiling,
@@ -803,32 +883,96 @@ function safeHook<Args extends unknown[]>(hook: ((...args: Args) => void) | unde
 }
 
 /**
- * One AUTO-gas definition mid-flight through its chainId group in
- * {@link buildAndSignBatchForDelivery}: its resolved signers and its
- * UNSIGNED, ceiling-limited build — the same two values
- * `buildAndSignTransaction`'s own AUTO-gas branch carries forward from build
- * to calibrate. `index` is the position in the ORIGINAL `definitions` array
- * passed to `buildAndSignBatchForDelivery`, not the position within the
- * group — every result is written back there.
+ * One definition mid-flight through its chainId group in
+ * {@link buildAndSignBatchForDelivery}: its resolved signers, kind-tagged by
+ * gas mode below. `index` is the position in the ORIGINAL `definitions`
+ * array passed to `buildAndSignBatchForDelivery`, not the position within
+ * the group — every result is written back there.
  */
-interface PendingAutoGasLeg {
+interface PendingLeg {
   index: number;
   definition: CodexTxDefinition;
   signers: CodexTxDefinition["signers"];
+}
+
+/**
+ * One AUTO-gas definition, built (ceiling-limited, UNSIGNED) and ready for
+ * the combined `simulateBatch` sentinel-gas probe — mirrors
+ * `buildAndSignTransaction`'s own AUTO-gas branch exactly, up to (not
+ * including) calibration.
+ */
+interface PreparedAutoLeg extends PendingLeg {
+  kind: "auto";
   tx: IUnsignedCommand;
 }
 
 /**
- * One chainId group's worth of AUTO-gas definitions, built/calibrated/signed
- * off ONE `client.simulateBatch` call instead of N sequential
- * `preflightRead` calls — the batched counterpart of
- * `buildAndSignTransaction`'s AUTO-gas branch. Writes every definition's
- * outcome (by its original index) into `results`; never throws, matching
- * this file's F-002 "never throws" posture — any unexpected per-definition
- * throw is caught and converted to a `BuildAndSignFailure` for THAT
- * definition alone, never aborting its siblings' already-computed results.
+ * One manual-gas definition, built at its OWN declared gas (no ceiling
+ * override — manual gas is never recalibrated) and signed for real UP FRONT
+ * — mirrors `buildAndSignTransaction`'s own manual-gas branch exactly. Its
+ * REAL signature array rides along in the combined `simulateBatch` call as a
+ * correctness-check-ONLY probe (the node call underneath runs
+ * `signatureVerification: false` regardless, the same mode the per-leg
+ * `dirtyRead` this replaces already used — see
+ * docs/work/pythia-manual-gas-batching/design.md's "Found while verifying"
+ * citation chain). `status === "success"` means `signed` IS the final
+ * result; nothing is rebuilt or re-signed for a manual-gas leg.
  */
-async function buildAndSignAutoGasGroup(
+interface PreparedManualLeg extends PendingLeg {
+  kind: "manual";
+  tx: IUnsignedCommand;
+  signed: unknown;
+}
+
+type PreparedLeg = PreparedAutoLeg | PreparedManualLeg;
+
+/**
+ * Derive the REQ-23 request key + networkId from an already-signed
+ * artifact — the EXACT extraction `buildAndSignTransaction` already uses
+ * (`signedAny.hash`, parsing `signedAny.cmd` for `networkId`), shared here
+ * so `buildAndSignGroup`'s AUTO-gas (post-calibration sign) and manual-gas
+ * (pre-batch sign) success branches don't each reimplement it — that would
+ * make this the extraction's THIRD independent copy in this file.
+ */
+function deriveRequestKeyAndNetworkId(signed: unknown): {
+  requestKey: string | null;
+  networkId?: string;
+} {
+  const signedAny = signed as { hash?: unknown; cmd?: unknown };
+  const requestKey = typeof signedAny.hash === "string" ? signedAny.hash : null;
+  let networkId: string | undefined;
+  try {
+    const parsed = JSON.parse(
+      typeof signedAny.cmd === "string" ? signedAny.cmd : "{}",
+    ) as { networkId?: string };
+    if (typeof parsed.networkId === "string") networkId = parsed.networkId;
+  } catch {
+    /* cmd not JSON-parseable — leave networkId undefined */
+  }
+  return { requestKey, networkId };
+}
+
+/**
+ * One chainId group's worth of definitions — BOTH gas modes — built/signed
+ * off ONE combined `client.simulateBatch` call instead of N sequential
+ * per-leg node round trips (AUTO-gas: N `preflightRead` calls, unchanged
+ * since `pythia-simulate-batch-gas`/0.37.4; manual-gas: N `dirtyRead` calls,
+ * newly batched by this topic — see docs/work/pythia-manual-gas-batching/
+ * design.md for why routing a manual-gas leg's correctness check through
+ * `simulateBatch` instead of `dirtyRead` is a pure batching change, not a
+ * semantic one: both run the node at the identical `preflight: false,
+ * signatureVerification: false` mode, verified against the real SDK).
+ * Writes every definition's outcome (by its original index) into `results`;
+ * never throws, matching this file's F-002 "never throws" posture — any
+ * unexpected per-definition throw is caught and converted to a
+ * `BuildAndSignFailure` for THAT definition alone, never aborting its
+ * siblings' already-computed results.
+ *
+ * `ctx.resolver` is expected to already be the per-call
+ * {@link cachingResolver} wrapper `buildAndSignBatchForDelivery` constructs
+ * once — this function never wraps it itself.
+ */
+async function buildAndSignGroup(
   chainId: string,
   indices: number[],
   definitions: CodexTxDefinition[],
@@ -840,9 +984,12 @@ async function buildAndSignAutoGasGroup(
 
   // Resolve signers per definition first — a zero-signers definition fails
   // alone (same message `buildAndSignForDelivery` already uses) and is
-  // excluded from this group's simulate batch, rather than aborting the
-  // whole group.
-  const pending: PendingAutoGasLeg[] = [];
+  // excluded from this group's simulate batch, REGARDLESS of its gas mode:
+  // this used to be an AUTO-gas-only check here, since a manual-gas
+  // definition got it for free from the per-definition
+  // `buildAndSignForDelivery` call this function's own caller no longer
+  // makes for manual-gas legs.
+  const pending: PendingLeg[] = [];
   for (const index of indices) {
     const definition = definitions[index];
     const signers = effectiveSigners(definition, runtime.namespace);
@@ -854,10 +1001,7 @@ async function buildAndSignAutoGasGroup(
       };
       continue;
     }
-    // `tx` is filled in below, once per surviving entry — placeholder here
-    // keeps the signer-resolution and build steps as two clearly separate
-    // passes, matching the design doc's own ordering.
-    pending.push({ index, definition, signers, tx: undefined as unknown as IUnsignedCommand });
+    pending.push({ index, definition, signers });
   }
   if (pending.length === 0) return;
 
@@ -868,7 +1012,9 @@ async function buildAndSignAutoGasGroup(
 
   if (!client.simulateBatch) {
     // Unreachable in practice — callers check capability first — but must
-    // degrade to a clear per-leg failure rather than throw.
+    // degrade to a clear per-leg failure rather than throw. Applies to
+    // BOTH gas modes now: a manual-gas leg has no alternative mechanism to
+    // fall back to any more either.
     for (const leg of pending) {
       results[leg.index] = {
         ok: false,
@@ -879,15 +1025,25 @@ async function buildAndSignAutoGasGroup(
     return;
   }
 
-  // Build each surviving definition's UNSIGNED, ceiling-limited tx — exactly
-  // like `buildAndSignTransaction`'s own AUTO-gas branch. An unexpected
-  // throw here (e.g. a runtime missing `gasMeta`) fails that ONE definition
-  // alone.
-  const built: PendingAutoGasLeg[] = [];
+  // Build (+ sign, for manual-gas) each surviving definition's cmd. An
+  // unexpected throw here (e.g. a runtime missing `gasMeta`, or a rejecting
+  // manual-gas sign) fails that ONE definition alone.
+  const built: PreparedLeg[] = [];
   for (const leg of pending) {
     try {
-      leg.tx = buildTransaction(runtime, leg.definition, leg.signers, ceiling);
-      built.push(leg);
+      if (leg.definition.config.autoGasLimit) {
+        // Ceiling-limited, UNSIGNED — exactly `buildAndSignTransaction`'s
+        // own AUTO-gas branch.
+        const tx = buildTransaction(runtime, leg.definition, leg.signers, ceiling);
+        built.push({ kind: "auto", ...leg, tx });
+      } else {
+        // The definition's OWN declared gas, no override — manual gas is
+        // never recalibrated — then signed for real UP FRONT, since there
+        // is nothing left to recalibrate after the simulate call either.
+        const tx = buildTransaction(runtime, leg.definition, leg.signers, undefined);
+        const signed = await signTransaction(runtime, resolver, leg.signers, tx);
+        built.push({ kind: "manual", ...leg, tx, signed });
+      }
     } catch (e) {
       results[leg.index] = {
         ok: false,
@@ -898,7 +1054,21 @@ async function buildAndSignAutoGasGroup(
   }
   if (built.length === 0) return;
 
-  const cmds = built.map((leg) => ({ cmd: leg.tx.cmd, hash: leg.tx.hash, sigs: [] as unknown[] }));
+  // ONE combined cmds array — AUTO-gas entries carry no signatures (a
+  // sentinel, pre-signature gas probe, unchanged from before this topic);
+  // manual-gas entries carry their REAL signature array (safe: the node
+  // call underneath is `signatureVerification: false` regardless, the same
+  // mode `dirtyRead` already used for this exact leg — see this function's
+  // own doc comment).
+  const cmds = built.map((leg) =>
+    leg.kind === "auto"
+      ? { cmd: leg.tx.cmd, hash: leg.tx.hash, sigs: [] as unknown[] }
+      : {
+          cmd: leg.tx.cmd,
+          hash: leg.tx.hash,
+          sigs: (leg.signed as { sigs?: unknown[] }).sigs ?? [],
+        },
+  );
 
   let simResults: Array<{ index: number; response?: DirtyReadResult; error?: string }>;
   try {
@@ -910,16 +1080,16 @@ async function buildAndSignAutoGasGroup(
     }
     return;
   }
-  const byGlobalIndex = new Map(simResults.map((r) => [r.index, r] as const));
+  const byLocalIndex = new Map(simResults.map((r) => [r.index, r] as const));
 
-  // Calibrate + rebuild + sign each surviving leg whose simulate result
-  // adopted real gas — sequentially, so one leg's unexpected throw (e.g.
-  // `signTransaction` rejecting) is caught and converted to a failure for
-  // THAT leg alone without disturbing its siblings' already-written results.
+  // Process each surviving leg by its position in `cmds`/`built` —
+  // sequentially, so one leg's unexpected throw (e.g. the AUTO-gas re-sign
+  // rejecting) is caught and converted to a failure for THAT leg alone
+  // without disturbing its siblings' already-written results.
   for (let i = 0; i < built.length; i++) {
     const leg = built[i];
     try {
-      const result = byGlobalIndex.get(i);
+      const result = byLocalIndex.get(i);
       if (!result) {
         results[leg.index] = {
           ok: false,
@@ -938,6 +1108,11 @@ async function buildAndSignAutoGasGroup(
         };
         continue;
       }
+      // Shared across BOTH kinds: a manual-gas leg's correctness check and
+      // an AUTO-gas leg's sentinel-gas probe fail identically here, with
+      // the EXACT SAME message `dirtyReadError` would already produce for
+      // this raw result — a manual-gas leg's failure wording is therefore
+      // unchanged from what its OLD per-leg `dirtyRead` would have said.
       if (result.response.result.status !== "success") {
         results[leg.index] = {
           ok: false,
@@ -948,49 +1123,45 @@ async function buildAndSignAutoGasGroup(
         continue;
       }
 
-      // Adopted ONLY here, per the design's one correctness-critical branch:
-      // `result.response.result.status === "success"`.
-      const gasUsed = result.response.gas || 0;
-      if (gasUsed > ceiling) {
-        results[leg.index] = {
-          ok: false,
-          chainId: leg.definition.config.chainId,
-          error: `Transaction needs ${gasUsed} gas, over the block limit of ${ceiling} — no gas setting can mine it. Reduce the transaction's size or complexity.`,
-          rawResult: result.response.result,
-          gasUsed,
-        };
-        continue;
+      let signed: unknown;
+      if (leg.kind === "auto") {
+        // Adopted ONLY here, per the design's one correctness-critical
+        // branch: `result.response.result.status === "success"`.
+        const gasUsed = result.response.gas || 0;
+        if (gasUsed > ceiling) {
+          results[leg.index] = {
+            ok: false,
+            chainId: leg.definition.config.chainId,
+            error: `Transaction needs ${gasUsed} gas, over the block limit of ${ceiling} — no gas setting can mine it. Reduce the transaction's size or complexity.`,
+            rawResult: result.response.result,
+            gasUsed,
+          };
+          continue;
+        }
+
+        // Calibrated via `calibrateBatchedAutoGas`, NOT `calibrateAutoGas`
+        // — see its own doc comment for why this call site needs
+        // `simIncludesSize: false`, unlike `buildAndSignTransaction`'s
+        // genuinely-`preflightRead`-sourced single-leg branch.
+        let tx = leg.tx;
+        if (gasUsed > 0) {
+          const calibrated = calibrateBatchedAutoGas(runtime, tx, gasUsed, leg.signers, ceiling);
+          tx = buildTransaction(runtime, leg.definition, leg.signers, calibrated);
+        }
+        signed = await signTransaction(runtime, resolver, leg.signers, tx);
+      } else {
+        // Manual gas: nothing to recalibrate — the ALREADY-SIGNED artifact
+        // from the prepare step above IS the final result.
+        signed = leg.signed;
       }
 
-      // The EXACT existing calibration sequence from
-      // `buildAndSignTransaction`'s AUTO-gas branch, reused verbatim.
-      let tx = leg.tx;
-      if (gasUsed > 0) {
-        const calibrated = calibrateAutoGas(runtime, tx, gasUsed, leg.signers, ceiling);
-        tx = buildTransaction(runtime, leg.definition, leg.signers, calibrated);
-      }
-      const signed = await signTransaction(runtime, resolver, leg.signers, tx);
-
-      // Same request-key/networkId derivation `buildAndSignTransaction`
-      // already uses.
-      const signedAny = signed as { hash?: unknown; cmd?: unknown };
-      const derivedRequestKey = typeof signedAny.hash === "string" ? signedAny.hash : null;
-      let derivedNetworkId: string | undefined;
-      try {
-        const parsed = JSON.parse(
-          typeof signedAny.cmd === "string" ? signedAny.cmd : "{}",
-        ) as { networkId?: string };
-        if (typeof parsed.networkId === "string") derivedNetworkId = parsed.networkId;
-      } catch {
-        /* cmd not JSON-parseable — leave networkId undefined */
-      }
-
+      const { requestKey, networkId } = deriveRequestKeyAndNetworkId(signed);
       results[leg.index] = {
         ok: true,
         chainId: leg.definition.config.chainId,
         signed,
-        requestKey: derivedRequestKey,
-        networkId: derivedNetworkId,
+        requestKey,
+        networkId,
         client,
       };
       // Only fire the hook when a request key was genuinely derivable —
@@ -1000,8 +1171,9 @@ async function buildAndSignAutoGasGroup(
       // it on a result this same package treats as a failure moments later
       // would contradict "built_at is never stamped for a leg whose build
       // failed" (review-found, see docs/work/khronoton-live-build-progress/
-      // design.md).
-      if (derivedRequestKey) safeHook(onLegBuilt, leg.index);
+      // design.md). Now applied uniformly to BOTH gas modes, not just
+      // AUTO-gas.
+      if (requestKey) safeHook(onLegBuilt, leg.index);
     } catch (e) {
       results[leg.index] = {
         ok: false,
@@ -1016,12 +1188,19 @@ async function buildAndSignAutoGasGroup(
  * Drop-in replacement for calling {@link buildAndSignForDelivery} once per
  * definition: returns one result per input `definitions` entry, in the SAME
  * order, in the exact same `BuildAndSignResult | BuildAndSignFailure` union.
- * Manual-gas definitions go through the EXISTING, unchanged
- * `buildAndSignForDelivery` one at a time — this function never alters that
- * path. AUTO-gas definitions are grouped by `definition.config.chainId` (in
- * practice always one group) and build/calibrate/sign off ONE
- * `client.simulateBatch` call per group instead of N sequential
- * `preflightRead` calls (see `docs/work/pythia-simulate-batch-gas/design.md`).
+ * EVERY definition — AUTO-gas and manual-gas alike — is grouped by
+ * `definition.config.chainId` (in practice usually one group) and
+ * build/sign off ONE combined `client.simulateBatch` call per group instead
+ * of N sequential per-leg node round trips: AUTO-gas adopts/calibrates gas
+ * from the sentinel-gas probe (unchanged since `pythia-simulate-batch-gas`,
+ * 0.37.4); manual-gas rides its REAL, already-signed `{cmd, hash, sigs}`
+ * through the SAME combined call purely as a correctness check, replacing
+ * its own former per-leg `dirtyRead` (see
+ * `docs/work/pythia-manual-gas-batching/design.md` — the two node-side
+ * modes are byte-for-byte identical, so this is a batching-only change, not
+ * a semantic one). A per-call keypair cache ({@link cachingResolver}) is
+ * threaded through every signing call this makes, across both gas modes, so
+ * a signer shared by many legs in one call is resolved at most once.
  *
  * Never throws (F-002): every per-definition failure — including an
  * unexpected throw anywhere in a definition's own build/sign work — is
@@ -1029,11 +1208,11 @@ async function buildAndSignAutoGasGroup(
  *
  * `onLegBuilt`, if provided, is called once per definition, synchronously,
  * the instant THAT definition's result is written as `{ ok: true, ... }` —
- * for both the manual-gas split and the AUTO-gas group's own per-leg loop —
- * with `index` being that definition's position in the INPUT `definitions`
- * array (the same index `results[index]` uses). Never called for a failed
- * build. Swallows its own throw (see `safeHook`) — never lets an
- * observability hook break real build/sign work.
+ * for BOTH gas modes — with `index` being that definition's position in the
+ * INPUT `definitions` array (the same index `results[index]` uses). Never
+ * called for a failed build, nor for an `ok: true` result whose request key
+ * could not be derived. Swallows its own throw (see `safeHook`) — never lets
+ * an observability hook break real build/sign work.
  */
 export async function buildAndSignBatchForDelivery(
   definitions: CodexTxDefinition[],
@@ -1042,25 +1221,21 @@ export async function buildAndSignBatchForDelivery(
 ): Promise<Array<BuildAndSignResult | BuildAndSignFailure>> {
   const results: Array<BuildAndSignResult | BuildAndSignFailure> = new Array(definitions.length);
 
-  const autoGasIndicesByChain = new Map<string, number[]>();
+  const indicesByChain = new Map<string, number[]>();
   for (let index = 0; index < definitions.length; index++) {
     const definition = definitions[index];
-    if (definition.config.autoGasLimit) {
-      const indices = autoGasIndicesByChain.get(definition.config.chainId) ?? [];
-      indices.push(index);
-      autoGasIndicesByChain.set(definition.config.chainId, indices);
-    } else {
-      results[index] = await buildAndSignForDelivery(definition, ctx);
-      // Same `requestKey`-not-just-`ok` gate as the AUTO-gas group's own
-      // success site below — a review-found consistency fix, see this
-      // function's own doc comment.
-      const manualResult = results[index]!;
-      if (manualResult.ok && manualResult.requestKey) safeHook(onLegBuilt, index);
-    }
+    const indices = indicesByChain.get(definition.config.chainId) ?? [];
+    indices.push(index);
+    indicesByChain.set(definition.config.chainId, indices);
   }
 
-  for (const [chainId, indices] of autoGasIndicesByChain) {
-    await buildAndSignAutoGasGroup(chainId, indices, definitions, ctx, results, onLegBuilt);
+  // Scoped to EXACTLY ONE call — see `cachingResolver`'s own doc comment for
+  // why this must never be hoisted to module scope or shared cross-call.
+  const cachedResolver = cachingResolver(ctx.resolver);
+  const groupCtx: ExecutorCtx = { ...ctx, resolver: cachedResolver };
+
+  for (const [chainId, indices] of indicesByChain) {
+    await buildAndSignGroup(chainId, indices, definitions, groupCtx, results, onLegBuilt);
   }
 
   return results;
