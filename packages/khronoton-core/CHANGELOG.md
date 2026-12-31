@@ -4,6 +4,30 @@ All notable changes to `@ancientpantheon/khronoton-core`.
 
 The engine's pre-extraction history lives in the AncientHoldings hub, whose inline scheduler ("Cronoton") this package extracts and generalises.
 
+## 0.37.7 — 2026-12-31
+
+**PATCH — additive reliability fix, no breaking change.** Now that the fleet runs Chainweb
+3.3.0-stoa1, closes the long-standing evict wedge where a submitted-but-unmined leg could freeze a
+barrier forever: `reconcileStrandedLegs` (`runs-driver.ts`) previously `continue`d past any leg
+`pollRequestKeys` didn't report landed, with no way to tell "still genuinely in flight" from
+"silently dropped out of the mempool." Full design: `docs/work/chainweb-330-stoa1-mempool-reaper/design.md`.
+
+Adds `ChainClient.mempoolMember?(requestKeys, chainId)` (new, raw-`fetch`-implemented in
+`stoachain.ts`, against the real Chainweb `POST .../pact/api/v1/mempool/member` route — no SDK
+primitive exists for it) as a second reconciliation tier: for every leg still absent after the
+poll, one call per chain asks the mempool directly. `"unknown"`/`"badlisted"` (treated
+identically — both mean "this specific tx will never be mined, by this node") revive the leg (new
+`reviveStrandedLeg` store function — `recoverExpiredBatchLeg`'s generalized sibling, fenced on
+`status = 'submitted'` alone, no `batch_id` requirement) for a fresh rebuild/resign/resubmit if its
+run is still live, or mark it `failed` directly if its run already reached a terminal state —
+mirroring `reconcileExpiredBatchLegs`'s existing dual-outcome pattern exactly, including its
+lost-race swallow and success-gated audit. `"pending"` legs are left untouched. A client lacking
+`mempoolMember` sees byte-identical behavior to before this release (confirmed via a dedicated
+regression test). A `TxExpired`-shaped `/poll` response needed zero new code — confirmed via a
+regression test that it already flowed through the existing landed-but-failed branch.
+`reconcileStrandedLegs`'s return type gains `revived: number`, additive only. Reviewed via nectar:
+no findings. **1957 specs pass.**
+
 ## 0.37.6 — 2026-12-31
 
 **PATCH — performance fix, no breaking change.** Per a Hub handoff on `VaultRewardsEvictor`

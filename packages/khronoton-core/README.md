@@ -6,6 +6,17 @@ Khronoton is the "When do I act?" Constructor of the Pantheon architecture — t
 
 ## Status
 
+**`0.37.7` on public npmjs** — **PATCH, reliability fix.** Released 2026-12-31. Now that the fleet
+runs Chainweb 3.3.0-stoa1, closes the long-standing evict wedge where a submitted-but-unmined leg
+could freeze a barrier forever. New `ChainClient.mempoolMember?` (raw-fetch against the real
+`POST .../pact/api/v1/mempool/member` route) is a second `reconcileStrandedLegs` tier: a leg still
+absent after `pollRequestKeys` gets ONE mempool-membership check per chain; `"unknown"`/
+`"badlisted"` revive the leg (new `reviveStrandedLeg`) if its run is still live, or mark it
+`failed` if the run already terminalized — mirroring `reconcileExpiredBatchLegs`'s existing
+dual-outcome/lost-race pattern exactly. `"pending"` legs are untouched. A client lacking
+`mempoolMember` sees byte-identical behavior to before (dedicated regression test). Reviewed via
+nectar: no findings. **1957 specs pass.**
+
 **`0.37.6` on public npmjs** — **PATCH, performance fix.** Released 2026-12-31. Per a Hub handoff
 on `VaultRewardsEvictor` (502-leg evict step), 0.37.4's `pythiaSimulateBatchGas` made no measurable
 difference because it only ever batched AUTO-gas legs — evict's planner uses manual gas, which was
@@ -440,6 +451,14 @@ npm install @ancientpantheon/khronoton-core
 ```
 
 ## Version history
+
+**v0.37.7** — Now that the fleet runs Chainweb 3.3.0-stoa1, closes the long-standing evict wedge
+where a submitted-but-unmined leg could freeze a barrier forever. New `ChainClient.mempoolMember?`
+(raw-fetch against the real mempool-member route) is a second `reconcileStrandedLegs` tier: a leg
+still absent after `pollRequestKeys` gets a mempool-membership check; `"unknown"`/`"badlisted"`
+revive it (new `reviveStrandedLeg`) if its run is still live, or mark it `failed` if the run
+already terminalized. A client lacking `mempoolMember` sees byte-identical behavior to before.
+Full design: `docs/work/chainweb-330-stoa1-mempool-reaper/design.md`.
 
 **v0.37.6** — Per a Hub handoff on `VaultRewardsEvictor`, 0.37.4's `pythiaSimulateBatchGas` flag
 made no measurable difference because it only ever batched AUTO-gas legs; manual-gas legs (evict's

@@ -65,6 +65,7 @@ import {
   recoverExpiredBatchLeg,
   releaseExpiredLegClaims,
   releaseLegClaim,
+  reviveStrandedLeg,
   markLegBuilt,
   markLegConfirmed,
   markLegFailed,
@@ -1442,10 +1443,36 @@ export async function advanceInFlightRunsOnce(
  * `handlePoll`'s own "one request per chain" shape, so reconciling many
  * stranded legs across many runs still costs at most one `pollRequestKeys`
  * call per distinct chain, not one per leg.
+ *
+ * SECOND TIER (docs/work/chainweb-330-stoa1-mempool-reaper/design.md):
+ * `/poll` only ever reports a LANDED transaction, so a leg whose key comes
+ * back absent is genuinely ambiguous — still in flight, or permanently
+ * dead (dropped, never accepted, or TTL-expired before ever being
+ * reported) — with no way for `/poll` alone to distinguish the two. Every
+ * leg still absent after the `/poll` pass above is collected (per chain)
+ * and, ONLY when `client.mempoolMember` exists this pass, checked ONCE per
+ * chain against Chainweb 3.3.0-stoa1's `mempool/member` route. A client
+ * lacking it sees byte-identical behavior to before this tier existed — the
+ * still-absent legs are simply left alone, exactly like the original
+ * `continue`. `"pending"` membership means the leg is genuinely still held
+ * in the mempool — left untouched, no action. `"unknown"`/`"badlisted"`
+ * both mean this specific transaction will never be mined (see
+ * `ChainClient.mempoolMember`'s own doc comment for why both verdicts are
+ * treated identically) — the EXACT SAME dual-outcome pattern
+ * {@link reconcileExpiredBatchLegs} already established for the Pythia-
+ * batch-expiry case: a still-live run gets its leg reset to `pending` via
+ * {@link reviveStrandedLeg} for the next `driveRunOnce` pass to rebuild/
+ * resign/resubmit (counted/audited only on a genuine revival — a lost race
+ * is a silent no-op, matching `reviveStrandedLeg`'s own boolean return
+ * semantics); an already-terminal run instead gets {@link markLegFailed}
+ * directly (same {@link LegNotSubmittedError}-swallowing lost-race
+ * handling, same "only audit when the write genuinely succeeded" gating a
+ * prior review found and fixed for `reconcileExpiredBatchLegs` — not
+ * repeated here).
  */
 export async function reconcileStrandedLegs(
   ctx: RunsDriverCtx,
-): Promise<{ confirmed: number; failed: number }> {
+): Promise<{ confirmed: number; failed: number; revived: number }> {
   const stranded = listStrandedSubmittedLegs({ db: ctx.db });
 
   const byChain = new Map<
@@ -1465,13 +1492,21 @@ export async function reconcileStrandedLegs(
 
   let confirmed = 0;
   let failed = 0;
+  let revived = 0;
   for (const [chainId, legsForChain] of byChain) {
     const client = ctx.runtime.createClient(ctx.runtime.getPactUrl(chainId));
     const polled =
       (await client.pollRequestKeys?.(legsForChain.map((l) => l.request_key), chainId)) ?? {};
+    const stillAbsent: typeof legsForChain = [];
     for (const leg of legsForChain) {
       const landed = polled[leg.request_key];
-      if (!landed) continue; // still pending — absent key means "not landed yet"
+      if (!landed) {
+        // Still absent from /poll — genuinely ambiguous on its own (see this
+        // function's own doc comment); deferred to the mempool-membership
+        // tier below instead of a bare `continue`.
+        stillAbsent.push(leg);
+        continue;
+      }
       if (landed.result.status === "success") {
         markLegConfirmed(leg.id, { db: ctx.db });
         confirmed += 1;
@@ -1484,9 +1519,67 @@ export async function reconcileStrandedLegs(
         failed += 1;
       }
     }
+
+    if (client.mempoolMember && stillAbsent.length > 0) {
+      const membership = await client.mempoolMember(
+        stillAbsent.map((l) => l.request_key),
+        chainId,
+      );
+      for (const leg of stillAbsent) {
+        const state = membership[leg.request_key];
+        if (state !== "unknown" && state !== "badlisted") continue; // "pending" (or unreported) — genuinely still in flight
+
+        const run = getRun(leg.run_id, { db: ctx.db });
+        const runIsTerminal =
+          !run || run.status === "succeeded" || run.status === "failed" || run.status === "abandoned";
+
+        if (runIsTerminal) {
+          let markedFailed = true;
+          try {
+            markLegFailed(
+              leg.id,
+              {
+                errorMessage: `mempool reports this leg's transaction as ${state} (chainId ${chainId}) and its run already reached a terminal state`,
+              },
+              { db: ctx.db },
+            );
+          } catch (err) {
+            if (!(err instanceof LegNotSubmittedError)) throw err;
+            // Lost a race against something else between the lookup above
+            // and this write — a safe no-op, matching
+            // `reconcileExpiredBatchLegs`'s own lost-race handling. Must
+            // NOT count as "failed" below, nor fire an audit for it.
+            markedFailed = false;
+          }
+          if (markedFailed) {
+            failed += 1;
+            await ctx.onAudit({
+              action: "codex_cronoton_run_leg.mempool_dead_on_terminal_run",
+              result: "failure",
+              targetKind: "codex_cronoton_run_leg",
+              targetId: leg.id,
+              detail: { runId: leg.run_id, stepIndex: leg.step_index, legIndex: leg.leg_index, chainId, membership: state },
+            });
+          }
+        } else if (reviveStrandedLeg(leg.id, { db: ctx.db })) {
+          revived += 1;
+          await ctx.onAudit({
+            action: "codex_cronoton_run_leg.mempool_revived",
+            result: "success",
+            targetKind: "codex_cronoton_run_leg",
+            targetId: leg.id,
+            detail: { runId: leg.run_id, stepIndex: leg.step_index, legIndex: leg.leg_index, chainId, membership: state },
+          });
+        }
+        // `reviveStrandedLeg` returning `false` means something else (a
+        // concurrent sweep call, or the ordinary chain-poll path) already
+        // resolved this exact leg between the lookup above and this write —
+        // already handled elsewhere this same instant, nothing further to do.
+      }
+    }
   }
 
-  return { confirmed, failed };
+  return { confirmed, failed, revived };
 }
 
 /**

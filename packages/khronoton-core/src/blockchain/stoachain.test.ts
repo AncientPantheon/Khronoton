@@ -364,4 +364,49 @@ describe("createStoachainRuntime — createClient wrapper (preflightRead + getBl
     const client = rt.createClient("https://node.example/chainweb/0.0/mainnet01/chain/0/pact");
     await expect(client.pollRequestKeys!(["key-a", "key-b"], "0")).resolves.toEqual({});
   });
+
+  it("mempoolMember(requestKeys, chainId) POSTs to the mempool/member route with {requestKeys} and returns the parsed response verbatim on 200", async () => {
+    const fetchMock = vi.fn(async () => ({
+      ok: true,
+      json: async () => ({ "key-a": "pending", "key-b": "badlisted" }),
+    }));
+    vi.stubGlobal("fetch", fetchMock);
+    const rt = await createStoachainRuntime();
+    const client = rt.createClient("https://node.example/chainweb/0.0/mainnet01/chain/0/pact");
+
+    const out = await client.mempoolMember!(["key-a", "key-b"], "2");
+
+    expect(out).toEqual({ "key-a": "pending", "key-b": "badlisted" });
+    expect(fetchMock).toHaveBeenCalledWith(
+      `https://node.example/chainweb/0.0/${mockNetwork}/chain/2/pact/api/v1/mempool/member`,
+      expect.objectContaining({
+        method: "POST",
+        body: JSON.stringify({ requestKeys: ["key-a", "key-b"] }),
+      }),
+    );
+  });
+
+  it("mempoolMember(requestKeys, chainId) throws on a non-2xx response — unlike getBlockGasLimit, this never silently degrades", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => ({ ok: false, status: 500, statusText: "Internal Server Error" })),
+    );
+    const rt = await createStoachainRuntime();
+    const client = rt.createClient("https://node.example/chainweb/0.0/mainnet01/chain/0/pact");
+
+    await expect(client.mempoolMember!(["key-a"], "0")).rejects.toThrow();
+  });
+
+  it("mempoolMember(requestKeys, chainId) throws when fetch itself rejects (network failure) — unlike getBlockGasLimit, this never silently degrades", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => {
+        throw new Error("network down");
+      }),
+    );
+    const rt = await createStoachainRuntime();
+    const client = rt.createClient("https://node.example/chainweb/0.0/mainnet01/chain/0/pact");
+
+    await expect(client.mempoolMember!(["key-a"], "0")).rejects.toThrow("network down");
+  });
 });

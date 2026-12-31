@@ -512,6 +512,41 @@ export function recoverExpiredBatchLeg(legId: string, batchId: string, dep: DbDe
 }
 
 /**
+ * The GENERAL-PURPOSE sibling of {@link recoverExpiredBatchLeg}
+ * (docs/work/chainweb-330-stoa1-mempool-reaper/design.md). That function is
+ * specific to a Pythia-batch-expiry verdict (hence its `batch_id = ?` fence);
+ * this one is for ANY stranded `submitted` leg a reconciliation sweep has
+ * independently confirmed is mempool-dead — not landed per `/poll`, not held
+ * per `mempoolMember` — regardless of whether it ever went through Pythia's
+ * batch lifecycle at all. Same reset (`status -> 'pending'`, `request_key`/
+ * `chain_id`/`submitted_at`/`batch_id`/`claimed_at` all `NULL`) for the same
+ * reason {@link recoverExpiredBatchLeg} clears `claimed_at`: moving `status`
+ * back to `'pending'` must restore {@link claimLegForSubmit}'s own invariant
+ * (`status = 'pending' AND claimed_at IS NULL`) itself, not depend on the
+ * unrelated `releaseExpiredLegClaims` lease sweep to do it later.
+ *
+ * The conditional `WHERE id = ? AND status = 'submitted'` deliberately omits
+ * the `batch_id` fence {@link recoverExpiredBatchLeg} uses — this leg may or
+ * may not have one; clearing `batch_id` unconditionally on revival is
+ * harmless either way, matching that function's own existing choice to
+ * always clear it. Returns `true` iff this call's own `WHERE` actually
+ * matched a row (the same "lost a race" semantics {@link recoverExpiredBatchLeg}
+ * already documents — e.g. the leg already resolved via the ordinary
+ * `handlePoll` path, or a previous concurrent sweep call already revived it).
+ */
+export function reviveStrandedLeg(legId: string, dep: DbDep): boolean {
+  const result = dep.db
+    .prepare(
+      `UPDATE codex_cronoton_run_legs
+          SET status = 'pending', request_key = NULL, chain_id = NULL,
+              submitted_at = NULL, batch_id = NULL, claimed_at = NULL
+        WHERE id = ? AND status = 'submitted'`,
+    )
+    .run(legId);
+  return result.changes === 1;
+}
+
+/**
  * Free any `pending` leg's `claimed_at` once it has been held at least
  * `leaseMs` (docs/work/khronoton-stale-claim-recovery/design.md) — the
  * reconciliation sweep {@link claimLegForSubmit}'s own doc comment named as

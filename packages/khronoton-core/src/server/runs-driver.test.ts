@@ -168,6 +168,12 @@ const finalizeBatch = vi.fn();
 // method above, so individual tests can attach (or deliberately omit) it
 // from `currentClient` and assert on call counts/arguments either way.
 const getBatchStatus = vi.fn();
+// Backs `reconcileStrandedLegs`'s mempool-membership second tier (docs/work/
+// chainweb-330-stoa1-mempool-reaper/design.md) — module-level like every
+// other client method above, so individual tests can attach (or
+// deliberately omit) it from `currentClient` and assert on call
+// counts/arguments either way.
+const mempoolMember = vi.fn();
 /** A `ChainClient` exposing the full Pythia batch-delivery surface alongside the base methods — `hasPythiaBatchCapability` requires both `openBatch` and `broadcast`. */
 function makePythiaCapableClient(): ChainClient {
   return { dirtyRead, submit, listen, broadcast, openBatch, appendToBatch, finalizeBatch };
@@ -3356,7 +3362,11 @@ describe(
 
       const result = await reconcileStrandedLegs(makeCtx());
 
-      expect(result).toEqual({ confirmed: 1, failed: 0 });
+      // `revived: 0` added alongside `confirmed`/`failed` (docs/work/
+      // chainweb-330-stoa1-mempool-reaper/design.md's additive return-shape
+      // change) — this fixture's client has no `mempoolMember`, so the new
+      // tier never runs.
+      expect(result).toEqual({ confirmed: 1, failed: 0, revived: 0 });
       expect(listRunLegs(runId, { db })[0].status).toBe("confirmed");
       expect(getRun(runId, { db })!.status).toBe("succeeded"); // the run's own status is untouched
     });
@@ -3383,7 +3393,9 @@ describe(
 
       const result = await reconcileStrandedLegs(makeCtx());
 
-      expect(result).toEqual({ confirmed: 0, failed: 1 });
+      // `revived: 0` added (see the comment on this describe block's first
+      // test) — no `mempoolMember` on this fixture's client.
+      expect(result).toEqual({ confirmed: 0, failed: 1, revived: 0 });
       const legs = listRunLegs(runId, { db });
       expect(legs.find((l) => l.id === failedLegId)!.status).toBe("failed");
       expect(legs.find((l) => l.id === failedLegId)!.error_message).toBe("insufficient funds");
@@ -3414,17 +3426,146 @@ describe(
 
       const result = await reconcileStrandedLegs(makeCtx());
 
-      expect(result).toEqual({ confirmed: 2, failed: 0 });
+      // `revived: 0` added (see the comment on this describe block's first
+      // test) — no `mempoolMember` on this fixture's client.
+      expect(result).toEqual({ confirmed: 2, failed: 0, revived: 0 });
       expect(pollRequestKeys).toHaveBeenCalledTimes(2); // one per distinct chain
       expect(pollRequestKeys).toHaveBeenCalledWith(["RK-C0"], "0");
       expect(pollRequestKeys).toHaveBeenCalledWith(["RK-C1"], "1");
     });
 
-    it("is a pure no-op (no poll call, {confirmed:0, failed:0}) when nothing is stranded anywhere", async () => {
+    it("is a pure no-op (no poll call, {confirmed:0, failed:0, revived:0}) when nothing is stranded anywhere", async () => {
       const result = await reconcileStrandedLegs(makeCtx());
 
-      expect(result).toEqual({ confirmed: 0, failed: 0 });
+      expect(result).toEqual({ confirmed: 0, failed: 0, revived: 0 });
       expect(pollRequestKeys).not.toHaveBeenCalled();
+    });
+
+    // ── mempool-membership second tier (docs/work/chainweb-330-stoa1-mempool-reaper/design.md) ──
+
+    /** Seeds a run with one `submitted` leg whose request key `pollRequestKeys` will report absent, mirroring this describe block's own fixture style. */
+    function seedStillAbsentLeg(requestKey: string, codexCronotonId = "cc-1"): { runId: string; legId: string } {
+      const runId = createRun({ codexCronotonId, stepCount: 1 }, { db });
+      const legId = insertRunLeg(
+        { runId, stepIndex: 0, legIndex: 0, definitionJson: JSON.stringify(makePlannedLeg("(a)")) },
+        { db },
+      );
+      markLegSubmitted(legId, { requestKey, chainId: "0" }, { db });
+      return { runId, legId };
+    }
+
+    it("revives a still-absent leg of a LIVE run back to pending when mempoolMember reports 'unknown', clearing request_key/chain_id/submitted_at/claimed_at, counting revived and auditing mempool_revived", async () => {
+      const { runId, legId } = seedStillAbsentLeg("RK-UNKNOWN");
+      pollRequestKeys.mockResolvedValue({}); // still absent from /poll
+      mempoolMember.mockResolvedValue({ "RK-UNKNOWN": "unknown" });
+      currentClient = { dirtyRead, submit, listen, pollRequestKeys, mempoolMember };
+      const onAudit = vi.fn();
+
+      const result = await reconcileStrandedLegs(makeCtx({ onAudit }));
+
+      expect(result).toEqual({ confirmed: 0, failed: 0, revived: 1 });
+      const [leg] = listRunLegs(runId, { db });
+      expect(leg.status).toBe("pending");
+      expect(leg.request_key).toBeNull();
+      expect(leg.chain_id).toBeNull();
+      expect(leg.submitted_at).toBeNull();
+      expect(leg.claimed_at).toBeNull();
+      expect(onAudit).toHaveBeenCalledWith(
+        expect.objectContaining({ action: "codex_cronoton_run_leg.mempool_revived", targetId: legId }),
+      );
+    });
+
+    it("treats a 'badlisted' membership verdict identically to 'unknown' — same revival outcome", async () => {
+      const { runId, legId } = seedStillAbsentLeg("RK-BADLISTED");
+      pollRequestKeys.mockResolvedValue({});
+      mempoolMember.mockResolvedValue({ "RK-BADLISTED": "badlisted" });
+      currentClient = { dirtyRead, submit, listen, pollRequestKeys, mempoolMember };
+      const onAudit = vi.fn();
+
+      const result = await reconcileStrandedLegs(makeCtx({ onAudit }));
+
+      expect(result).toEqual({ confirmed: 0, failed: 0, revived: 1 });
+      const [leg] = listRunLegs(runId, { db });
+      expect(leg.status).toBe("pending");
+      expect(leg.request_key).toBeNull();
+      expect(leg.chain_id).toBeNull();
+      expect(leg.submitted_at).toBeNull();
+      expect(leg.claimed_at).toBeNull();
+      expect(onAudit).toHaveBeenCalledWith(
+        expect.objectContaining({ action: "codex_cronoton_run_leg.mempool_revived", targetId: legId }),
+      );
+    });
+
+    it("marks a still-absent leg failed (never revived) when mempoolMember reports it dead AND its run has already reached a terminal state", async () => {
+      const { runId, legId } = seedStillAbsentLeg("RK-DEAD-TERMINAL");
+      db.prepare(`UPDATE codex_cronoton_runs SET status = 'succeeded' WHERE id = ?`).run(runId);
+      pollRequestKeys.mockResolvedValue({});
+      mempoolMember.mockResolvedValue({ "RK-DEAD-TERMINAL": "unknown" });
+      currentClient = { dirtyRead, submit, listen, pollRequestKeys, mempoolMember };
+      const onAudit = vi.fn();
+
+      const result = await reconcileStrandedLegs(makeCtx({ onAudit }));
+
+      expect(result).toEqual({ confirmed: 0, failed: 1, revived: 0 });
+      const [leg] = listRunLegs(runId, { db });
+      expect(leg.status).toBe("failed");
+      expect(leg.error_message).toMatch(/mempool reports this leg's transaction as unknown/);
+      expect(onAudit).toHaveBeenCalledWith(
+        expect.objectContaining({ action: "codex_cronoton_run_leg.mempool_dead_on_terminal_run", targetId: legId }),
+      );
+    });
+
+    it("leaves a still-absent leg untouched when mempoolMember reports it 'pending' (genuinely still held in the mempool)", async () => {
+      const { runId } = seedStillAbsentLeg("RK-STILL-PENDING");
+      pollRequestKeys.mockResolvedValue({});
+      mempoolMember.mockResolvedValue({ "RK-STILL-PENDING": "pending" });
+      currentClient = { dirtyRead, submit, listen, pollRequestKeys, mempoolMember };
+      const onAudit = vi.fn();
+
+      const result = await reconcileStrandedLegs(makeCtx({ onAudit }));
+
+      expect(result).toEqual({ confirmed: 0, failed: 0, revived: 0 });
+      const [leg] = listRunLegs(runId, { db });
+      expect(leg.status).toBe("submitted"); // byte-identical to before — no write at all
+      expect(leg.request_key).toBe("RK-STILL-PENDING");
+      expect(onAudit).not.toHaveBeenCalled();
+    });
+
+    it("regression: a client lacking mempoolMember entirely behaves byte-identically to before this tier existed — the still-absent leg stays untouched, revived is always 0, mempoolMember is never referenced", async () => {
+      const { runId } = seedStillAbsentLeg("RK-NO-MEMPOOL-MEMBER");
+      pollRequestKeys.mockResolvedValue({});
+      currentClient = { dirtyRead, submit, listen, pollRequestKeys }; // no mempoolMember this pass
+
+      const result = await reconcileStrandedLegs(makeCtx());
+
+      expect(result).toEqual({ confirmed: 0, failed: 0, revived: 0 });
+      expect(mempoolMember).not.toHaveBeenCalled();
+      const [leg] = listRunLegs(runId, { db });
+      expect(leg.status).toBe("submitted");
+    });
+
+    it("a TxExpired-shaped /poll response (Chainweb 3.3.0-stoa1's own hasExpired synthesized CommandResult) flows through the EXISTING landed-but-failed branch with zero new code involved — proves this part of the design's ask needed no new logic at all", async () => {
+      const { runId, legId } = seedStillAbsentLeg("RK-TTL-EXPIRED");
+      pollRequestKeys.mockResolvedValue({
+        "RK-TTL-EXPIRED": {
+          result: {
+            status: "failure",
+            error: { message: "Transaction time-to-live has elapsed; it can no longer be mined." },
+          },
+        },
+      });
+      // No mempoolMember needed here at all — this leg already landed (as a
+      // failure) per /poll, so it never even reaches the still-absent array.
+      currentClient = { dirtyRead, submit, listen, pollRequestKeys };
+
+      const result = await reconcileStrandedLegs(makeCtx());
+
+      expect(result).toEqual({ confirmed: 0, failed: 1, revived: 0 });
+      const [leg] = listRunLegs(runId, { db });
+      expect(leg.status).toBe("failed");
+      expect(leg.error_message).toBe("Transaction time-to-live has elapsed; it can no longer be mined.");
+      expect(leg.id).toBe(legId);
+      expect(mempoolMember).not.toHaveBeenCalled();
     });
   },
 );

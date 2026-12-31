@@ -42,6 +42,7 @@ import {
   recoverExpiredBatchLeg,
   releaseExpiredLegClaims,
   releaseLegClaim,
+  reviveStrandedLeg,
   setLegBatchId,
   touchRunDeadline,
 } from "./runs.js";
@@ -969,6 +970,70 @@ describe("recoverExpiredBatchLeg — markLegSubmitted's inverse, resetting an ex
     // intervening releaseExpiredLegClaims call and no wait for any lease to
     // elapse.
     expect(claimLegForSubmit(legId, new Date().toISOString(), { db })).toBe(true);
+  });
+});
+
+describe("reviveStrandedLeg — the general-purpose sibling of recoverExpiredBatchLeg, fenced on status alone (docs/work/chainweb-330-stoa1-mempool-reaper/design.md)", () => {
+  it("resets a submitted leg WITH a batch_id back to pending, clearing request_key/chain_id/submitted_at/batch_id/claimed_at", () => {
+    const runId = createRun({ codexCronotonId: "cc-1", stepCount: 3 }, { db });
+    const legId = insertRunLeg({ runId, stepIndex: 0, legIndex: 0, definitionJson: "{}" }, { db });
+    const claimedAt = new Date().toISOString();
+    claimLegForSubmit(legId, claimedAt, { db });
+    markLegSubmitted(legId, { requestKey: "abc", chainId: "0", claimedAt }, { db });
+    setLegBatchId(legId, "batch-1", { db });
+
+    const result = reviveStrandedLeg(legId, { db });
+
+    expect(result).toBe(true);
+    const [leg] = listRunLegs(runId, { db });
+    expect(leg.status).toBe("pending");
+    expect(leg.request_key).toBeNull();
+    expect(leg.chain_id).toBeNull();
+    expect(leg.submitted_at).toBeNull();
+    expect(leg.batch_id).toBeNull();
+    expect(leg.claimed_at).toBeNull();
+  });
+
+  it("revives a submitted leg with NO batch_id identically — proving this function is NOT batch-specific, unlike recoverExpiredBatchLeg", () => {
+    const runId = createRun({ codexCronotonId: "cc-1", stepCount: 3 }, { db });
+    const legId = insertRunLeg({ runId, stepIndex: 0, legIndex: 0, definitionJson: "{}" }, { db });
+    markLegSubmitted(legId, { requestKey: "abc", chainId: "0" }, { db });
+    // Never went through Pythia's batch lifecycle at all.
+    const [before] = listRunLegs(runId, { db });
+    expect(before.batch_id).toBeNull();
+
+    const result = reviveStrandedLeg(legId, { db });
+
+    expect(result).toBe(true);
+    const [leg] = listRunLegs(runId, { db });
+    expect(leg.status).toBe("pending");
+    expect(leg.request_key).toBeNull();
+    expect(leg.chain_id).toBeNull();
+    expect(leg.submitted_at).toBeNull();
+    expect(leg.batch_id).toBeNull();
+  });
+
+  it("returns false and leaves the row untouched for a still-pending (never-submitted) leg — the WHERE status='submitted' fence correctly refuses", () => {
+    const runId = createRun({ codexCronotonId: "cc-1", stepCount: 3 }, { db });
+    const legId = insertRunLeg({ runId, stepIndex: 0, legIndex: 0, definitionJson: "{}" }, { db });
+
+    const result = reviveStrandedLeg(legId, { db });
+
+    expect(result).toBe(false);
+    const [leg] = listRunLegs(runId, { db });
+    expect(leg.status).toBe("pending");
+  });
+
+  it("returns false on a second call against an already-revived leg — not idempotently 'succeeding' twice", () => {
+    const runId = createRun({ codexCronotonId: "cc-1", stepCount: 3 }, { db });
+    const legId = insertRunLeg({ runId, stepIndex: 0, legIndex: 0, definitionJson: "{}" }, { db });
+    markLegSubmitted(legId, { requestKey: "abc", chainId: "0" }, { db });
+
+    const first = reviveStrandedLeg(legId, { db });
+    const second = reviveStrandedLeg(legId, { db });
+
+    expect(first).toBe(true);
+    expect(second).toBe(false);
   });
 });
 

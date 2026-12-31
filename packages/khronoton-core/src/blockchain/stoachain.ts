@@ -174,6 +174,34 @@ export async function createStoachainRuntime(
             return AUTO_GAS_CEILING_FALLBACK;
           }
         },
+        // `POST .../pact/api/v1/mempool/member` (Chainweb 3.3.0-stoa1) — the
+        // SDK has no client-side primitive for this route either (confirmed
+        // via grep: zero "mempool" references anywhere in
+        // `node_modules/@stoachain/*/dist/`), so this is a raw `fetch`
+        // following `getBlockGasLimit`'s own precedent, deriving `origin`
+        // from `url` the same way. UNLIKE `getBlockGasLimit`'s best-effort
+        // degrade-on-failure posture (and `pollRequestKeys`'s own degrade to
+        // `{}`), this method deliberately THROWS on any non-2xx response or
+        // network failure — see `seams.ts`'s `ChainClient.mempoolMember` doc
+        // comment for why a silent degrade here is unsafe (it could be
+        // misread as "every key unknown").
+        mempoolMember: async (requestKeys: string[], chainId: string) => {
+          const origin = url.replace(/\/chainweb\/.*$/, "");
+          const res = await fetch(
+            `${origin}/chainweb/0.0/${networkId}/chain/${encodeURIComponent(chainId)}/pact/api/v1/mempool/member`,
+            {
+              method: "POST",
+              headers: { "content-type": "application/json", accept: "application/json" },
+              body: JSON.stringify({ requestKeys }),
+            },
+          );
+          if (!res.ok) {
+            throw new Error(
+              `mempoolMember failed: ${res.status} ${res.statusText ?? ""}`.trim(),
+            );
+          }
+          return res.json() as Promise<Record<string, "pending" | "badlisted" | "unknown">>;
+        },
         pollRequestKeys: async (keys: string[], chainId: string) => {
           // Best-effort, same degrade-to-fallback contract as
           // `getBlockGasLimit` above — here the fallback is `{}` (every key

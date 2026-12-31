@@ -200,6 +200,38 @@ export interface ChainClient {
    */
   getBatchStatus?(batchId: string): Promise<PythiaBatchStatus>;
   /**
+   * Read mempool membership for many request keys on ONE chain in a single
+   * call — `POST .../pact/api/v1/mempool/member` (Chainweb 3.3.0-stoa1).
+   * Confirmed wire shape against the real node source
+   * (`Chainweb.Pact.RestAPI.Mempool.MempoolMemberRequest`/
+   * `MempoolMemberResponse`): request body `{requestKeys}`, response an
+   * object keyed by request key, each value one of three states.
+   *
+   * `"pending"` means the mempool currently holds the transaction, awaiting
+   * block inclusion. `"unknown"` means the mempool never received the
+   * transaction, OR it already landed (check `/poll` FIRST — this method is
+   * never a substitute for {@link pollRequestKeys}, only a second-tier check
+   * for a key `/poll` did NOT report), OR its TTL ran out, OR the mempool
+   * had no room. `"badlisted"` means this node rejected it during
+   * block-building and remembers that for a bounded time; both
+   * `"badlisted"` and `"unknown"` are the two "this specific tx will never
+   * be mined, by this node" verdicts a caller should treat identically —
+   * see `docs/work/chainweb-330-stoa1-mempool-reaper/design.md` for why a
+   * REVIVED leg (a fresh rebuild+resign, different hash) is unaffected by
+   * either.
+   *
+   * UNLIKE `getBlockGasLimit`'s own best-effort degrade-on-failure posture,
+   * a real implementation of THIS method must THROW on any non-2xx response
+   * or network failure (not silently degrade to an empty object) — the
+   * whole point of this call is to distinguish real states, and a
+   * silently-empty result could be misread as "every key unknown" by a
+   * naive caller. This is a deliberate choice, not an oversight.
+   */
+  mempoolMember?(
+    requestKeys: string[],
+    chainId: string,
+  ): Promise<Record<string, "pending" | "badlisted" | "unknown">>;
+  /**
    * Batch up to 250 `/local` gas simulations server-side in one call —
    * `POST /stoachain/simulate-batch` (Pythia v3.5.1). A present `.response`
    * at a given index is structurally the SAME shape as this file's own
